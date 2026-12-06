@@ -3,8 +3,16 @@ name = "vernam-entropy"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description = "Camera-noise TRNG for Vernam pads: calibration, health tests, Toeplitz extraction"
+
+[features]
+# Synthetic sensor model (Poisson + Gaussian frames) for tests, demos and the FFI smoke test.
+synth = []
 
 [dependencies]
+getrandom = "0.3"
+zeroize = "1.8"
 
 [lints]
 workspace = true

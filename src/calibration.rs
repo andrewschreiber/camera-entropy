@@ -1,0 +1,606 @@
+//! Per-device calibration from a burst of frames at several brightness levels.
+//!
+//! The routine (all on disjoint frame pairs, so fixed-pattern noise cancels):
+//! 1. **Clean planes:** per Bayer phase, the correlation of pair differences with same-plane
+//!    neighbours (and, for green, the diagonal other-green neighbours). A spatially filtered
+//!    plane correlates (iPhone 17: blue +0.17, green +0.215); a clean one does not (red ≤ 0.008).
+//! 2. **Gain step:** the spacing of the digital-gain comb in the clean planes' raw values.
+//! 3. **Photon transfer:** per pixel, mean signal `S` above black and temporal variance
+//!    `sum(d^2) / 2P`; binned by `S` and fitted `var = intercept + slope * S` (slope = conversion
+//!    gain in DN/e⁻; iPhone 17 red: 194.3 + 7.788 S).
+//! 4. **Pixel mask:** pixels whose pooled variance is far below (or above) the fit's prediction.
+//! 5. **Assessed bound:** the model's `h` at the brightest calibrated signal bin, so live
+//!    accounting never extrapolates the fit upward; optionally capped by an external assessment.
+
+use crate::frame::{Cfa, FrameError, Plane, RawFrame};
+use crate::health;
+use crate::model;
+
+/// Pixels excluded from symbol extraction (1 bit per frame pixel, raster order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelMask {
+    bits: Vec<u64>,
+    len: usize,
+}
+
+impl PixelMask {
+    pub fn new(len: usize) -> PixelMask {
+        PixelMask {
+            bits: vec![0; len.div_ceil(64)],
+            len,
+        }
+    }
+
+    #[inline]
+    pub fn is_masked(&self, idx: usize) -> bool {
+        (self.bits[idx / 64] >> (idx % 64)) & 1 == 1
+    }
+
+    pub fn set(&mut self, idx: usize) {
+        self.bits[idx / 64] |= 1 << (idx % 64);
+    }
+
+    pub fn count(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// What a device's calibration establishes. Valid only for the recorded geometry and capture
+/// settings; the generator refuses frames that differ.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calibration {
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+    pub cfa: Cfa,
+    pub black_level: u16,
+    pub white_level: u16,
+    pub iso: u32,
+    pub exposure_ns: u64,
+    /// Clean planes by phase index (`2 * (y % 2) + x % 2`).
+    pub clean: [bool; 4],
+    /// Worst same-plane correlation of pair differences, by phase index.
+    pub plane_corr: [f64; 4],
+    /// Digital-gain step in DN (1.0 = no comb).
+    pub gain_step: f64,
+    /// Photon-transfer slope (conversion gain), DN/e⁻.
+    pub ptc_slope: f64,
+    /// Photon-transfer intercept (read noise + quantization variance), DN².
+    pub ptc_intercept: f64,
+    /// Read noise in e⁻ (intercept minus `step^2 / 12`).
+    pub read_noise_e: f64,
+    /// Signal range (DN above black) covered by the fit.
+    pub signal_min: f64,
+    pub signal_max: f64,
+    /// Assessed upper bound on credited min-entropy per symbol, bits.
+    pub h_bound: f64,
+    pub mask: PixelMask,
+}
+
+#[derive(Clone, Debug)]
+pub struct CalConfig {
+    pub device: String,
+    /// A plane is clean when its worst neighbour correlation is at most this.
+    pub max_plane_corr: f64,
+    /// Restrict the clean planes to these (e.g. `[Plane::R]` on iPhone).
+    pub only_planes: Option<Vec<Plane>>,
+    /// Mask a pixel whose pooled variance / predicted variance is below `mask_low` ...
+    pub mask_low: f64,
+    /// ... or above `mask_high` (defects, random telegraph noise).
+    pub mask_high: f64,
+    /// Signal bins with fewer pixels are left out of the fit.
+    pub min_bin_count: usize,
+    /// The fit needs `signal_max / signal_min` at least this.
+    pub min_signal_span: f64,
+    /// External assessed bound (e.g. from an SP 800-90B run); the smaller bound wins.
+    pub assessed_bound: Option<f64>,
+}
+
+impl Default for CalConfig {
+    fn default() -> Self {
+        CalConfig {
+            device: String::new(),
+            max_plane_corr: 0.03,
+            only_planes: None,
+            mask_low: 0.5,
+            mask_high: 3.0,
+            min_bin_count: 50,
+            min_signal_span: 2.0,
+            assessed_bound: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalError {
+    NoFrames,
+    Frame(FrameError),
+    /// Frames disagree on this setting.
+    Inconsistent(&'static str),
+    /// A level has fewer than 4 frames (2 disjoint pairs).
+    TooFewFrames {
+        level: usize,
+    },
+    NoCleanPlane {
+        corr: [f64; 4],
+    },
+    /// Fewer than two occupied codes: a stuck or empty sensor.
+    NoComb,
+    PtcFit(&'static str),
+    Decode(&'static str),
+}
+
+impl std::fmt::Display for CalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for CalError {}
+
+fn same_settings(a: &RawFrame, b: &RawFrame) -> Result<(), &'static str> {
+    if a.width != b.width || a.height != b.height {
+        return Err("geometry");
+    }
+    if a.cfa != b.cfa {
+        return Err("cfa");
+    }
+    if a.black_level != b.black_level || a.white_level != b.white_level {
+        return Err("levels");
+    }
+    if a.iso != b.iso {
+        return Err("iso");
+    }
+    if a.exposure_ns != b.exposure_ns {
+        return Err("exposure");
+    }
+    Ok(())
+}
+
+fn pearson(s: &[f64; 6]) -> f64 {
+    let [n, sa, sb, sab, saa, sbb] = *s;
+    if n < 2.0 {
+        return 0.0;
+    }
+    let cov = sab - sa * sb / n;
+    let va = saa - sa * sa / n;
+    let vb = sbb - sb * sb / n;
+    if va <= 0.0 || vb <= 0.0 {
+        return 0.0;
+    }
+    cov / (va * vb).sqrt()
+}
+
+/// Worst |correlation| of pair differences with same-plane neighbours, per phase.
+fn plane_correlations(levels: &[Vec<RawFrame>]) -> [f64; 4] {
+    let f0 = &levels[0][0];
+    let (w, h) = (f0.width as usize, f0.height as usize);
+    let planes = f0.cfa.planes();
+    let mut worst = [0f64; 4];
+    let mut d = vec![0f64; w * h];
+    for level in levels {
+        for p in 0..(level.len() / 2).min(2) {
+            let (a, b) = (&level[2 * p], &level[2 * p + 1]);
+            for (o, (x0, x1)) in d.iter_mut().zip(a.samples.iter().zip(&b.samples)) {
+                *o = *x1 as f64 - *x0 as f64;
+            }
+            for (ph, wst) in worst.iter_mut().enumerate() {
+                let (py, px) = (ph / 2, ph % 2);
+                let green = matches!(planes[ph], Plane::Gr | Plane::Gb);
+                let mut offs: Vec<(isize, isize)> = vec![(0, 2), (2, 0), (2, 2), (2, -2)];
+                if green {
+                    offs.extend([(1, 1), (1, -1)]);
+                }
+                for (dy, dx) in offs {
+                    let mut acc = [0f64; 6];
+                    for y in (py..h.saturating_sub(2)).step_by(2) {
+                        for x in ((px + 2)..w.saturating_sub(2)).step_by(2) {
+                            let (yy, xx) = ((y as isize + dy) as usize, (x as isize + dx) as usize);
+                            let (va, vb) = (d[y * w + x], d[yy * w + xx]);
+                            acc[0] += 1.0;
+                            acc[1] += va;
+                            acc[2] += vb;
+                            acc[3] += va * vb;
+                            acc[4] += va * va;
+                            acc[5] += vb * vb;
+                        }
+                    }
+                    *wst = wst.max(pearson(&acc).abs());
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// Calibrate from `levels`: each level is a burst (at least 4 frames) at one constant
+/// illumination; all frames share geometry and capture settings.
+pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibration, CalError> {
+    let f0 = levels
+        .first()
+        .and_then(|l| l.first())
+        .ok_or(CalError::NoFrames)?;
+    for (li, level) in levels.iter().enumerate() {
+        if level.len() < 4 {
+            return Err(CalError::TooFewFrames { level: li });
+        }
+        for f in level {
+            f.validate().map_err(CalError::Frame)?;
+            same_settings(f0, f).map_err(CalError::Inconsistent)?;
+        }
+    }
+    let (w, h) = (f0.width as usize, f0.height as usize);
+    let (black, white) = (f0.black_level, f0.white_level);
+
+    // 1. Clean planes.
+    let plane_corr = plane_correlations(levels);
+    let planes = f0.cfa.planes();
+    let mut clean = [false; 4];
+    for ph in 0..4 {
+        let allowed = cfg
+            .only_planes
+            .as_ref()
+            .is_none_or(|ps| ps.contains(&planes[ph]));
+        clean[ph] = allowed && plane_corr[ph] <= cfg.max_plane_corr;
+    }
+    if !clean.iter().any(|&c| c) {
+        return Err(CalError::NoCleanPlane { corr: plane_corr });
+    }
+    let idxs: Vec<u32> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (y, x)))
+        .filter(|&(y, x)| clean[2 * (y % 2) + x % 2])
+        .map(|(y, x)| (y * w + x) as u32)
+        .collect();
+
+    // 2. Gain step from the clean planes' raw values.
+    let mut hist = vec![0u32; 65536];
+    for f in levels.iter().flatten() {
+        for &i in &idxs {
+            hist[f.samples[i as usize] as usize] += 1;
+        }
+    }
+    let pairs: Vec<(u16, u32)> = hist
+        .iter()
+        .enumerate()
+        .filter(|(_, &c)| c > 0)
+        .map(|(v, &c)| (v as u16, c))
+        .collect();
+    let gain_step = health::estimate_step(&pairs).ok_or(CalError::NoComb)?;
+
+    // 3. Per-level per-pixel statistics, binned for the fit.
+    let nc = idxs.len();
+    let mut bins = vec![(0usize, 0f64, 0f64); model::NBINS];
+    let mut st = LevelStats::new(nc);
+    for level in levels {
+        st.compute(level, &idxs, black, white);
+        for k in 0..nc {
+            if let Some((s, var)) = st.pixel(k) {
+                let b = model::bin_of(s);
+                if b > 0 {
+                    bins[b].0 += 1;
+                    bins[b].1 += s;
+                    bins[b].2 += var;
+                }
+            }
+        }
+    }
+    let pts: Vec<(f64, f64, f64)> = bins
+        .iter()
+        .filter(|b| b.0 >= cfg.min_bin_count)
+        .map(|b| (b.1 / b.0 as f64, b.2 / b.0 as f64, b.0 as f64))
+        .collect();
+    if pts.len() < 3 {
+        return Err(CalError::PtcFit("fewer than 3 populated signal bins"));
+    }
+    let signal_min = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    let signal_max = pts.iter().map(|p| p.0).fold(0.0, f64::max);
+    if signal_max < cfg.min_signal_span * signal_min {
+        return Err(CalError::PtcFit(
+            "signal span too narrow: add brighter or darker levels",
+        ));
+    }
+    // Weights n / var^2: the sampling variance of a variance estimate is about 2 var^2 / n.
+    let wpts: Vec<(f64, f64, f64)> = pts
+        .iter()
+        .map(|p| (p.0, p.1, p.2 / (p.1 * p.1).max(1e-9)))
+        .collect();
+    let (ptc_slope, ptc_intercept) = model::wls(&wpts).ok_or(CalError::PtcFit("degenerate fit"))?;
+    if ptc_slope <= 0.0 {
+        return Err(CalError::PtcFit("variance does not grow with signal"));
+    }
+    let read_noise_e = (ptc_intercept - gain_step * gain_step / 12.0)
+        .max(0.0)
+        .sqrt()
+        / ptc_slope;
+
+    // 4. Pixel mask: mean over levels of observed / predicted variance (a second pass, so each
+    //    level counts equally and the test has 2P degrees of freedom per level).
+    let mut ratio_sum = vec![0f32; nc];
+    let mut ratio_n = vec![0u8; nc];
+    for level in levels {
+        st.compute(level, &idxs, black, white);
+        for k in 0..nc {
+            if let Some((s, var)) = st.pixel(k) {
+                let pred = (ptc_intercept + ptc_slope * s.max(0.0)).max(1e-9);
+                ratio_sum[k] += (var / pred) as f32;
+                ratio_n[k] += 1;
+            }
+        }
+    }
+    let mut mask = PixelMask::new(w * h);
+    for k in 0..nc {
+        let ratio = ratio_sum[k] as f64 / ratio_n[k].max(1) as f64;
+        if ratio_n[k] == 0 || ratio < cfg.mask_low || ratio > cfg.mask_high {
+            mask.set(idxs[k] as usize);
+        }
+    }
+
+    // 5. Assessed bound at the brightest populated bin's lower edge.
+    let top = bins
+        .iter()
+        .rposition(|b| b.0 >= cfg.min_bin_count)
+        .unwrap_or(0);
+    let mut h_bound = model::h_diff(model::bin_lo(top), ptc_slope, gain_step, 16);
+    if let Some(ext) = cfg.assessed_bound {
+        h_bound = h_bound.min(ext);
+    }
+
+    Ok(Calibration {
+        device: cfg.device.clone(),
+        width: f0.width,
+        height: f0.height,
+        cfa: f0.cfa,
+        black_level: black,
+        white_level: white,
+        iso: f0.iso,
+        exposure_ns: f0.exposure_ns,
+        clean,
+        plane_corr,
+        gain_step,
+        ptc_slope,
+        ptc_intercept,
+        read_noise_e,
+        signal_min,
+        signal_max,
+        h_bound,
+        mask,
+    })
+}
+
+/// Per-pixel sums over one level's disjoint pairs.
+struct LevelStats {
+    sum_v: Vec<u64>,
+    sum_d2: Vec<u64>,
+    clipped: Vec<bool>,
+    np: usize,
+    black: f64,
+}
+
+impl LevelStats {
+    fn new(nc: usize) -> LevelStats {
+        LevelStats {
+            sum_v: vec![0; nc],
+            sum_d2: vec![0; nc],
+            clipped: vec![false; nc],
+            np: 0,
+            black: 0.0,
+        }
+    }
+
+    fn compute(&mut self, level: &[RawFrame], idxs: &[u32], black: u16, white: u16) {
+        self.sum_v.fill(0);
+        self.sum_d2.fill(0);
+        self.clipped.fill(false);
+        self.np = level.len() / 2;
+        self.black = black as f64;
+        for p in 0..self.np {
+            let (a, b) = (&level[2 * p].samples, &level[2 * p + 1].samples);
+            for (k, &i) in idxs.iter().enumerate() {
+                let (va, vb) = (a[i as usize], b[i as usize]);
+                self.sum_v[k] += va as u64 + vb as u64;
+                let d = vb as i64 - va as i64;
+                self.sum_d2[k] += (d * d) as u64;
+                self.clipped[k] |= va == 0 || vb == 0 || va >= white || vb >= white;
+            }
+        }
+    }
+
+    /// `(signal above black, temporal variance)` of pixel `k`, unless clipped.
+    fn pixel(&self, k: usize) -> Option<(f64, f64)> {
+        if self.clipped[k] || self.np == 0 {
+            return None;
+        }
+        let s = self.sum_v[k] as f64 / (2 * self.np) as f64 - self.black;
+        Some((s, self.sum_d2[k] as f64 / (2 * self.np) as f64))
+    }
+}
+
+const MAGIC: &[u8; 8] = b"VCAL1\0\0\0";
+
+impl Calibration {
+    /// Versioned little-endian encoding, for the app to store per device.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        o.extend_from_slice(MAGIC);
+        let dev = self.device.as_bytes();
+        o.extend_from_slice(&(dev.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        o.extend_from_slice(&dev[..dev.len().min(u16::MAX as usize)]);
+        o.extend_from_slice(&self.width.to_le_bytes());
+        o.extend_from_slice(&self.height.to_le_bytes());
+        o.push(self.cfa.code());
+        o.extend_from_slice(&self.black_level.to_le_bytes());
+        o.extend_from_slice(&self.white_level.to_le_bytes());
+        o.extend_from_slice(&self.iso.to_le_bytes());
+        o.extend_from_slice(&self.exposure_ns.to_le_bytes());
+        o.push(
+            self.clean
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c as u8) << i)
+                .sum(),
+        );
+        for v in self.plane_corr.iter().chain(&[
+            self.gain_step,
+            self.ptc_slope,
+            self.ptc_intercept,
+            self.read_noise_e,
+            self.signal_min,
+            self.signal_max,
+            self.h_bound,
+        ]) {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        o.extend_from_slice(&(self.mask.len as u64).to_le_bytes());
+        for wd in &self.mask.bits {
+            o.extend_from_slice(&wd.to_le_bytes());
+        }
+        o
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Calibration, CalError> {
+        let mut r = Reader { b, i: 0 };
+        if r.take(8)? != MAGIC {
+            return Err(CalError::Decode("bad magic"));
+        }
+        let dl = u16::from_le_bytes(r.arr()?) as usize;
+        let device =
+            String::from_utf8(r.take(dl)?.to_vec()).map_err(|_| CalError::Decode("device"))?;
+        let width = u32::from_le_bytes(r.arr()?);
+        let height = u32::from_le_bytes(r.arr()?);
+        let cfa = Cfa::from_code(r.take(1)?[0]).ok_or(CalError::Decode("cfa"))?;
+        let black_level = u16::from_le_bytes(r.arr()?);
+        let white_level = u16::from_le_bytes(r.arr()?);
+        let iso = u32::from_le_bytes(r.arr()?);
+        let exposure_ns = u64::from_le_bytes(r.arr()?);
+        let cb = r.take(1)?[0];
+        let clean = [cb & 1 != 0, cb & 2 != 0, cb & 4 != 0, cb & 8 != 0];
+        let mut f = [0f64; 11];
+        for v in f.iter_mut() {
+            *v = f64::from_le_bytes(r.arr()?);
+        }
+        let len = u64::from_le_bytes(r.arr()?) as usize;
+        if len != width as usize * height as usize {
+            return Err(CalError::Decode("mask length"));
+        }
+        let mut mask = PixelMask::new(len);
+        for wd in mask.bits.iter_mut() {
+            *wd = u64::from_le_bytes(r.arr()?);
+        }
+        if r.i != b.len() {
+            return Err(CalError::Decode("trailing bytes"));
+        }
+        Ok(Calibration {
+            device,
+            width,
+            height,
+            cfa,
+            black_level,
+            white_level,
+            iso,
+            exposure_ns,
+            clean,
+            plane_corr: [f[0], f[1], f[2], f[3]],
+            gain_step: f[4],
+            ptc_slope: f[5],
+            ptc_intercept: f[6],
+            read_noise_e: f[7],
+            signal_min: f[8],
+            signal_max: f[9],
+            h_bound: f[10],
+            mask,
+        })
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], CalError> {
+        let s = self
+            .b
+            .get(self.i..self.i + n)
+            .ok_or(CalError::Decode("truncated"))?;
+        self.i += n;
+        Ok(s)
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], CalError> {
+        let mut a = [0u8; N];
+        a.copy_from_slice(self.take(N)?);
+        Ok(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Calibration recovers the synthetic sensor's red-only clean plane, comb step, photon-
+    /// transfer slope and read noise, masks its noiseless pixels, and survives a round trip.
+    #[test]
+    fn recovers_synthetic_sensor() {
+        let (sensor, cal) = crate::synth::fixture();
+        let red = sensor.cfa.phase_of(Plane::R);
+        for ph in 0..4 {
+            assert_eq!(
+                cal.clean[ph],
+                ph == red,
+                "phase {ph}: corr {:?}",
+                cal.plane_corr
+            );
+        }
+        assert!(
+            (cal.gain_step / sensor.step - 1.0).abs() < 0.01,
+            "step {}",
+            cal.gain_step
+        );
+        assert!(
+            (cal.ptc_slope / sensor.gain - 1.0).abs() < 0.05,
+            "slope {}",
+            cal.ptc_slope
+        );
+        // var = g^2 read^2 + step^2 / 12 = 213.5 DN^2 for the synthetic sensor.
+        let want_o = (sensor.gain * sensor.read_e).powi(2) + sensor.step.powi(2) / 12.0;
+        assert!(
+            (cal.ptc_intercept / want_o - 1.0).abs() < 0.2,
+            "intercept {}",
+            cal.ptc_intercept
+        );
+        assert!(
+            (cal.read_noise_e / sensor.read_e - 1.0).abs() < 0.2,
+            "read {}",
+            cal.read_noise_e
+        );
+        let (w, h) = (sensor.width as usize, sensor.height as usize);
+        let red_idx: Vec<usize> = (0..w * h)
+            .filter(|&i| 2 * ((i / w) % 2) + (i % w) % 2 == red)
+            .collect();
+        let dead = red_idx.iter().filter(|&&i| i % sensor.dead_every == 0);
+        assert!(dead.clone().count() > 0 && dead.clone().all(|&i| cal.mask.is_masked(i)));
+        let live_masked = red_idx
+            .iter()
+            .filter(|&&i| i % sensor.dead_every != 0 && cal.mask.is_masked(i));
+        let lm = live_masked.count();
+        assert!(
+            lm * 50 < red_idx.len(),
+            "too many live pixels masked: {lm} of {}",
+            red_idx.len()
+        );
+        assert!(
+            cal.h_bound > 4.0 && cal.h_bound < 6.0,
+            "h_bound {}",
+            cal.h_bound
+        );
+        assert_eq!(Calibration::from_bytes(&cal.to_bytes()), Ok(cal.clone()));
+    }
+}
