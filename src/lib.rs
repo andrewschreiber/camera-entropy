@@ -24,7 +24,7 @@
 //!
 //! What the claim rests on: the photon shot noise of a lit sensor, with read noise, fixed
 //! pattern and the quantizer offset all treated as known to the attacker; pixels independent; a
-//! device pipeline that does not inject structure. See the crate README for the limits.
+//! still scene; a device pipeline that does not inject structure. See the crate README for the limits.
 
 pub mod calibration;
 pub mod frame;

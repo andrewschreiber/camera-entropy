@@ -6,8 +6,9 @@
 //!    plane correlates (iPhone 17: blue +0.17, green +0.215); a clean one does not (red ≤ 0.008).
 //! 2. **Gain step:** the spacing of the digital-gain comb in the clean planes' raw values.
 //! 3. **Photon transfer:** per pixel, mean signal `S` above black and temporal variance
-//!    `sum(d^2) / 2P`; binned by `S` and fitted `var = intercept + slope * S` (slope = conversion
-//!    gain in DN/e⁻; iPhone 17 red: 194.3 + 7.788 S).
+//!    `sum(r^2) / 2P`, where `r` is `d` less its signal bin's mean in that pair (flicker is not
+//!    noise); binned by `S` and fitted `var = intercept + slope * S` (slope = conversion gain in
+//!    DN/e⁻; iPhone 17 red: 194.3 + 7.788 S).
 //! 4. **Pixel mask:** pixels whose pooled variance is far below (or above) the fit's prediction.
 //! 5. **Assessed bound:** the model's `h` at the brightest calibrated signal bin, so live
 //!    accounting never extrapolates the fit upward; optionally capped by an external assessment.
@@ -378,8 +379,10 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
 /// Per-pixel sums over one level's disjoint pairs.
 struct LevelStats {
     sum_v: Vec<u64>,
-    sum_d2: Vec<u64>,
+    /// Sum over pairs of `(d - mean d of the pixel's signal bin in that pair)^2`.
+    sum_r2: Vec<f64>,
     clipped: Vec<bool>,
+    bin_d: Vec<(i64, u32)>,
     np: usize,
     black: f64,
 }
@@ -388,8 +391,9 @@ impl LevelStats {
     fn new(nc: usize) -> LevelStats {
         LevelStats {
             sum_v: vec![0; nc],
-            sum_d2: vec![0; nc],
+            sum_r2: vec![0.0; nc],
             clipped: vec![false; nc],
+            bin_d: vec![(0, 0); model::NBINS],
             np: 0,
             black: 0.0,
         }
@@ -397,18 +401,33 @@ impl LevelStats {
 
     fn compute(&mut self, level: &[RawFrame], idxs: &[u32], black: u16, white: u16) {
         self.sum_v.fill(0);
-        self.sum_d2.fill(0);
+        self.sum_r2.fill(0.0);
         self.clipped.fill(false);
         self.np = level.len() / 2;
         self.black = black as f64;
+        let clip = |v: u16| v == 0 || v >= white;
+        let bin = |va: u16, vb: u16| model::bin_of((va as f64 + vb as f64) / 2.0 - black as f64);
         for p in 0..self.np {
             let (a, b) = (&level[2 * p].samples, &level[2 * p + 1].samples);
+            // A frame-to-frame illumination change (flicker) shifts d in proportion to the
+            // signal. It is not noise: remove each signal bin's mean d in this pair, as the
+            // live path does per block.
+            self.bin_d.fill((0, 0));
+            for &i in idxs {
+                let (va, vb) = (a[i as usize], b[i as usize]);
+                if !clip(va) && !clip(vb) {
+                    let e = &mut self.bin_d[bin(va, vb)];
+                    e.0 += vb as i64 - va as i64;
+                    e.1 += 1;
+                }
+            }
             for (k, &i) in idxs.iter().enumerate() {
                 let (va, vb) = (a[i as usize], b[i as usize]);
                 self.sum_v[k] += va as u64 + vb as u64;
-                let d = vb as i64 - va as i64;
-                self.sum_d2[k] += (d * d) as u64;
-                self.clipped[k] |= va == 0 || vb == 0 || va >= white || vb >= white;
+                self.clipped[k] |= clip(va) || clip(vb);
+                let (sd, n) = self.bin_d[bin(va, vb)];
+                let r = (vb as i64 - va as i64) as f64 - sd as f64 / n.max(1) as f64;
+                self.sum_r2[k] += r * r;
             }
         }
     }
@@ -419,7 +438,7 @@ impl LevelStats {
             return None;
         }
         let s = self.sum_v[k] as f64 / (2 * self.np) as f64 - self.black;
-        Some((s, self.sum_d2[k] as f64 / (2 * self.np) as f64))
+        Some((s, self.sum_r2[k] / (2 * self.np) as f64))
     }
 }
 

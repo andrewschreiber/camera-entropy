@@ -1,14 +1,17 @@
 //! The generator: feed raw frames, pull extracted bytes, read the claim.
 //!
 //! Frames pair up in arrival order: `(f0, f1), (f2, f3), ...`, so no frame is used twice.
-//! For each pair, every clean, unmasked pixel whose two values are unclipped yields one symbol
-//! `round((v1 - v0) / step) mod 2^B`. Symbols fill blocks of `block_symbols`. Each block is
-//! health-tested, credited `k = safety * sum(h_symbol)` bits of min-entropy from the live shot-
-//! noise model (capped by the calibration's assessed bound), and hashed by a Toeplitz matrix with a
-//! fresh seed from the [`SeedSource`] to `m = k - 2 log2(1/eps)` bits. A block that fails any test
-//! is dropped and raises a [`HealthEvent`].
+//! Each pixel's signal is estimated from the **previous** pair, never from the pair whose
+//! difference it credits. For each pair, every clean, unmasked pixel whose four values are
+//! unclipped, whose estimate's lower bound gives at least `min_symbol_h`, and whose signal did not
+//! move yields one symbol `round((v1 - v0) / step) mod 2^B`. Symbols fill blocks of
+//! `block_symbols`. Each block is health-tested, credited `k = safety * sum(h_symbol) - leak` bits
+//! of min-entropy from the live shot-noise model (capped by the calibration's assessed bound), and
+//! hashed by a Toeplitz matrix with a fresh seed from the [`SeedSource`] to
+//! `m = k - 2 log2(1/eps)` bits. Any failure raises a [`HealthEvent`] and discards the whole
+//! pair's output; a failed pair's frames never contribute to a passing block.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use zeroize::Zeroize;
 
@@ -40,7 +43,7 @@ pub struct SeedError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Grade {
-    /// Physical TRNG with an assessed bound; every output block passed every health test.
+    /// Physical TRNG with an assessed bound; no health test failed in the session.
     Trng = 0,
     /// TRNG output XORed with CSPRNG output.
     TrngXorCsprng = 1,
@@ -54,25 +57,43 @@ pub struct Config {
     pub block_symbols: usize,
     /// Bits per symbol: the low bits of the quantized difference.
     pub symbol_bits: u32,
-    /// Per-block distance from uniform is `2^-eps_log2` (64 by default; 128 for root pads).
+    /// Per-block distance from uniform is `2^-eps_log2`: 64 (default) or 128 (spec §4).
     pub eps_log2: u32,
-    /// Credited `k` = safety × model min-entropy.
+    /// Credited `k` = safety × model min-entropy (before the leak deduction).
     pub safety: f64,
     /// Photon-transfer slope must be within calibrated ± this fraction.
     pub ptc_tolerance: f64,
-    /// Fano factor must be within 1 ± this.
+    /// Fano factor must be within 1 ± this (pooled, and per well-populated bin).
     pub fano_tolerance: f64,
     /// Fit the slope only when the block's signal spans at least this ratio; else anchor it.
     pub ptc_fit_min_span: f64,
-    /// Signal bins with fewer symbols are left out of the slope and Fano estimates.
+    /// Signal bins with fewer symbols are left out of the slope and pooled Fano estimates.
     pub min_bin_count: usize,
-    /// Pixels whose signal gives less than this (bits per symbol) are not used.
+    /// Bins with at least this many symbols also get their own Fano check.
+    pub bin_fano_min_count: usize,
+    /// Bins with at least `min_bin_count` symbols must carry this share of a block's credit.
+    pub min_tested_fraction: f64,
+    /// Pixels whose signal lower bound gives less than this (bits per symbol) are not used.
     pub min_symbol_h: f64,
+    /// A pixel is credited at its previous-pair signal estimate minus this many standard errors.
+    pub signal_z: f64,
+    /// Pixels whose estimate plus 5 single-frame sd exceeds this fraction of `white - black` are
+    /// not used (clipping and full-well nonlinearity).
+    pub saturation_headroom: f64,
+    /// A pixel whose current-pair mean differs from its estimate by more than this many sd is
+    /// skipped ...
+    pub motion_z: f64,
+    /// ... and a pair where more than this fraction of pixels moved fails (`SceneChange`).
+    pub max_motion_fraction: f64,
     pub max_clipped_fraction: f64,
     /// A pair whose frames agree on more than this fraction of usable pixels is a duplicate.
     pub near_duplicate_fraction: f64,
-    /// Recent frame hashes kept for the exact-duplicate check.
-    pub duplicate_window: usize,
+    /// Cross-pair reuse check (differences standardized by the model sd): row bands hold at
+    /// least this many clean pixels ...
+    pub reuse_band_pixels: usize,
+    /// ... and fail when the pair difference correlates with the previous pair's by more than
+    /// `max(reuse_min_corr, 6 / sqrt(band pixels))`.
+    pub reuse_min_corr: f64,
     /// Comb step must be within calibrated ± this fraction.
     pub comb_tolerance: f64,
     /// Halt after this many consecutive failures.
@@ -90,10 +111,17 @@ impl Default for Config {
             fano_tolerance: 0.25,
             ptc_fit_min_span: 4.0,
             min_bin_count: 32,
+            bin_fano_min_count: 128,
+            min_tested_fraction: 0.75,
             min_symbol_h: 0.5,
+            signal_z: 3.0,
+            saturation_headroom: 0.9,
+            motion_z: 5.0,
+            max_motion_fraction: 0.01,
             max_clipped_fraction: 0.05,
             near_duplicate_fraction: 0.9,
-            duplicate_window: 16,
+            reuse_band_pixels: 1024,
+            reuse_min_corr: 0.1,
             comb_tolerance: 0.05,
             max_consecutive_failures: 16,
         }
@@ -120,6 +148,7 @@ pub enum FeedError {
     /// Too many consecutive health failures; call [`Generator::reset_halt`] after fixing the
     /// capture (e.g. re-run calibration).
     Halted,
+    /// The seed source failed. The pair's output is discarded; feeding may continue.
     Seed(SeedError),
 }
 
@@ -137,7 +166,7 @@ pub struct BlockClaim {
     pub block: u64,
     /// Extractor input bits.
     pub n: usize,
-    /// Credited min-entropy, bits.
+    /// Credited min-entropy, bits, after the deduction for what the claim itself reveals.
     pub k: f64,
     /// Output bits.
     pub m: usize,
@@ -151,6 +180,8 @@ pub struct Report {
     pub pairs: u64,
     pub blocks_passed: u64,
     pub blocks_dropped: u64,
+    /// Health-test failures (frame and block level) in this session.
+    pub failures: u64,
     pub last: Option<BlockClaim>,
     pub min_k: f64,
     pub min_m: usize,
@@ -161,7 +192,9 @@ pub struct Report {
     pub union_eps_log2: f64,
     pub bytes_out: u64,
     pub bytes_available: usize,
-    /// `Some(Grade::Trng)` once any byte was produced (only passing blocks produce bytes).
+    /// `Some(Grade::Trng)` once bytes exist and no health test has failed in this session
+    /// (spec §4: grade 0 only if every block passed). Otherwise `None`: the output is not
+    /// grade 0, and the caller mixes it with a CSPRNG (grade 1) or discards it.
     pub grade: Option<Grade>,
     pub halted: bool,
 }
@@ -169,6 +202,7 @@ pub struct Report {
 #[derive(Clone, Copy, Default)]
 struct BinAcc {
     n: u32,
+    /// Sum of the current pair's `v0 + v1 - 2 black` (the realized signal, for the checks).
     sum_s2: u64,
     sum_d: i64,
     sum_d2: u64,
@@ -176,6 +210,8 @@ struct BinAcc {
 
 struct Block {
     symbols: Vec<u16>,
+    /// Credit bin of each symbol.
+    sym_bin: Vec<u8>,
     raw: Vec<u16>,
     bins: Vec<BinAcc>,
 }
@@ -183,43 +219,72 @@ struct Block {
 impl Block {
     fn reset(&mut self) {
         self.symbols.zeroize();
+        self.sym_bin.zeroize();
         self.raw.zeroize();
         self.bins.iter_mut().for_each(|b| *b = BinAcc::default());
     }
 }
 
+/// Output totals; snapshotted at the start of a pair and restored if the pair fails.
+#[derive(Clone)]
+struct Totals {
+    blocks_passed: u64,
+    last: Option<BlockClaim>,
+    min_k: f64,
+    min_m: usize,
+    total_k: f64,
+    total_m: u64,
+    out_len: usize,
+    bit_acc: u64,
+    bit_n: u32,
+}
+
 const SKIP: u8 = u8::MAX;
+
+/// Classes of per-symbol `h` (in units of 1/`H_CLASSES_PER_BIT` bit) for the RCT and APT.
+const H_CLASSES_PER_BIT: f64 = 2.0;
 
 pub struct Generator<S: SeedSource> {
     cal: Calibration,
     cfg: Config,
     seed: S,
     clean_idx: Vec<u32>,
-    /// `v0 + v1 - 2 * black` -> signal bin, or `SKIP` below `min_symbol_h`.
+    /// Start offsets into `clean_idx` of the row bands for the reuse check.
+    bands: Vec<usize>,
+    /// Previous pair's `v0 + v1 - 2 * black` -> credit bin, or `SKIP`.
     bin_table: Vec<u8>,
+    /// Previous pair's `v0 + v1 - 2 * black` -> largest allowed `|s2_now - s2_prev|`.
+    motion_thr: Vec<u32>,
+    /// Previous pair's `v0 + v1 - 2 * black` -> 1 / model sd of a pair difference.
+    inv_sd: Vec<f32>,
     inv_step: f64,
     sym_mask: u16,
+    leak_bits: f64,
     h_cache: HashMap<(usize, u32), f64>,
     pending: Option<RawFrame>,
-    recent: VecDeque<u64>,
+    /// Hash of every frame seen in this session (8 bytes per frame).
+    seen: HashSet<u64>,
+    /// The last pair that passed the frame checks, interleaved `(v0, v1)` per clean pixel.
+    prev: Vec<u16>,
+    has_prev: bool,
+    /// `prev` is a valid signal estimate for the next pair (no failure since it was taken).
+    est_ok: bool,
     block: Block,
     block_id: u64,
     out: Vec<u8>,
-    bit_acc: u64,
-    bit_n: u32,
+    tot: Totals,
     events: Vec<HealthEvent>,
     consecutive_failures: u32,
     halted: bool,
     frames: u64,
     pairs: u64,
-    blocks_passed: u64,
     blocks_dropped: u64,
-    last: Option<BlockClaim>,
-    min_k: f64,
-    min_m: usize,
-    total_k: f64,
-    total_m: u64,
-    bytes_out: u64,
+    failures: u64,
+}
+
+enum BlockOutcome {
+    Passed,
+    Failed,
 }
 
 impl<S: SeedSource> Generator<S> {
@@ -230,13 +295,20 @@ impl<S: SeedSource> Generator<S> {
         if cfg.block_symbols < health::APT_WINDOW {
             return Err(ConfigError::Invalid("block_symbols below the APT window"));
         }
-        if cfg.eps_log2 < 32 {
-            return Err(ConfigError::Invalid("eps_log2 below 32"));
+        if cfg.eps_log2 != 64 && cfg.eps_log2 != 128 {
+            return Err(ConfigError::Invalid("eps_log2 must be 64 or 128"));
         }
         if !(cfg.safety > 0.0 && cfg.safety <= 1.0) {
             return Err(ConfigError::Invalid("safety must be in (0, 1]"));
         }
-        if !(cal.gain_step >= 1.0 && cal.ptc_slope > 0.0 && cal.h_bound >= 0.0) {
+        if !(cfg.signal_z >= 0.0 && cfg.motion_z > 0.0) {
+            return Err(ConfigError::Invalid("signal_z and motion_z out of range"));
+        }
+        if !(cal.gain_step >= 1.0
+            && cal.ptc_slope > 0.0
+            && cal.ptc_intercept >= 0.0
+            && cal.h_bound >= 0.0)
+        {
             return Err(ConfigError::Invalid("calibration values out of range"));
         }
         let (w, h) = (cal.width as usize, cal.height as usize);
@@ -249,6 +321,7 @@ impl<S: SeedSource> Generator<S> {
             .map(|(y, x)| (y * w + x) as u32)
             .filter(|&i| !cal.mask.is_masked(i as usize))
             .collect();
+        let bands = row_bands(&clean_idx, w, cfg.reuse_band_pixels.max(1));
         let range = cal.white_level as usize - cal.black_level as usize;
         let mut bin_ok = [false; model::NBINS];
         for (b, ok) in bin_ok.iter_mut().enumerate().skip(1) {
@@ -259,20 +332,29 @@ impl<S: SeedSource> Generator<S> {
             *ok = model::h_diff(lo, cal.ptc_slope, cal.gain_step, cfg.symbol_bits)
                 >= cfg.min_symbol_h;
         }
-        if clean_idx.is_empty() || !bin_ok.iter().any(|&b| b) {
+        let (g, o) = (cal.ptc_slope, cal.ptc_intercept);
+        let (mut bin_table, mut motion_thr, mut inv_sd) = (Vec::new(), Vec::new(), Vec::new());
+        for s2 in 0..=2 * range {
+            let s = s2 as f64 / 2.0;
+            let var1 = o + g * s;
+            // Lower bound on the true signal from the previous pair's two-frame mean.
+            let s_lo = s - cfg.signal_z * (var1 / 2.0).sqrt();
+            let saturated = s + 5.0 * var1.sqrt() > cfg.saturation_headroom * range as f64;
+            let b = model::bin_of(s_lo);
+            bin_table.push(if b > 0 && bin_ok[b] && !saturated {
+                b as u8
+            } else {
+                SKIP
+            });
+            // Two two-frame means differ with sd sqrt(var1); in sum units that is 2 sqrt(var1).
+            motion_thr.push((cfg.motion_z * 2.0 * var1.sqrt()).ceil() as u32);
+            inv_sd.push((1.0 / (2.0 * var1).max(1e-9).sqrt()) as f32);
+        }
+        if clean_idx.is_empty() || bin_table.iter().all(|&b| b == SKIP) {
             return Err(ConfigError::NoUsablePixels);
         }
-        let bin_table: Vec<u8> = (0..=2 * range)
-            .map(|s2| {
-                let b = model::bin_of(s2 as f64 / 2.0);
-                if bin_ok[b] {
-                    b as u8
-                } else {
-                    SKIP
-                }
-            })
-            .collect();
         let nb = cfg.block_symbols;
+        let n_bits = nb * cfg.symbol_bits as usize;
         Ok(Generator {
             inv_step: 1.0 / cal.gain_step,
             sym_mask: if cfg.symbol_bits == 16 {
@@ -280,33 +362,45 @@ impl<S: SeedSource> Generator<S> {
             } else {
                 (1u16 << cfg.symbol_bits) - 1
             },
+            // The claim reveals m (one of at most n + 1 values) and that the block passed.
+            leak_bits: ((n_bits + 1) as f64).log2().ceil() + 1.0,
+            prev: vec![0; 2 * clean_idx.len()],
             clean_idx,
+            bands,
             bin_table,
+            motion_thr,
+            inv_sd,
             h_cache: HashMap::new(),
             pending: None,
-            recent: VecDeque::new(),
+            seen: HashSet::new(),
+            has_prev: false,
+            est_ok: false,
             block: Block {
                 symbols: Vec::with_capacity(nb),
+                sym_bin: Vec::with_capacity(nb),
                 raw: Vec::with_capacity(2 * nb),
                 bins: vec![BinAcc::default(); model::NBINS],
             },
             block_id: 0,
             out: Vec::new(),
-            bit_acc: 0,
-            bit_n: 0,
+            tot: Totals {
+                blocks_passed: 0,
+                last: None,
+                min_k: f64::INFINITY,
+                min_m: usize::MAX,
+                total_k: 0.0,
+                total_m: 0,
+                out_len: 0,
+                bit_acc: 0,
+                bit_n: 0,
+            },
             events: Vec::new(),
             consecutive_failures: 0,
             halted: false,
             frames: 0,
             pairs: 0,
-            blocks_passed: 0,
             blocks_dropped: 0,
-            last: None,
-            min_k: f64::INFINITY,
-            min_m: usize::MAX,
-            total_k: 0.0,
-            total_m: 0,
-            bytes_out: 0,
+            failures: 0,
             cal,
             cfg,
             seed,
@@ -325,17 +419,12 @@ impl<S: SeedSource> Generator<S> {
             self.frame_failure(HealthEvent::SettingsMismatch { frame: fno, field });
             return Ok(0);
         }
-        let hash = self.frame_hash(&frame);
-        if self.recent.contains(&hash) {
+        if !self.seen.insert(self.frame_hash(&frame)) {
             self.frame_failure(HealthEvent::DuplicateFrame {
                 frame: fno,
                 kind: DuplicateKind::Exact,
             });
             return Ok(0);
-        }
-        self.recent.push_back(hash);
-        while self.recent.len() > self.cfg.duplicate_window {
-            self.recent.pop_front();
         }
         match self.pending.take() {
             None => self.pending = Some(frame),
@@ -344,7 +433,7 @@ impl<S: SeedSource> Generator<S> {
                 self.process_pair(&first, &frame, fno)?;
             }
         }
-        Ok(self.out.len() - before)
+        Ok(self.out.len().saturating_sub(before))
     }
 
     /// Bytes ready to read.
@@ -368,37 +457,36 @@ impl<S: SeedSource> Generator<S> {
         std::mem::take(&mut self.events)
     }
 
-    /// Clear a halt (after the user fixed the capture or re-calibrated).
+    /// Clear a halt (after the user fixed the capture or re-calibrated). The session keeps its
+    /// failure count, so its output stays below grade 0.
     pub fn reset_halt(&mut self) {
         self.halted = false;
         self.consecutive_failures = 0;
     }
 
     pub fn report(&self) -> Report {
+        let t = &self.tot;
         let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
         Report {
             frames: self.frames,
             pairs: self.pairs,
-            blocks_passed: self.blocks_passed,
+            blocks_passed: t.blocks_passed,
             blocks_dropped: self.blocks_dropped,
-            last: self.last,
-            min_k: fin(self.min_k),
-            min_m: if self.min_m == usize::MAX {
-                0
-            } else {
-                self.min_m
-            },
-            total_k: self.total_k,
-            total_m: self.total_m,
+            failures: self.failures,
+            last: t.last,
+            min_k: fin(t.min_k),
+            min_m: if t.min_m == usize::MAX { 0 } else { t.min_m },
+            total_k: t.total_k,
+            total_m: t.total_m,
             eps_log2: self.cfg.eps_log2,
-            union_eps_log2: if self.blocks_passed == 0 {
+            union_eps_log2: if t.blocks_passed == 0 {
                 f64::NEG_INFINITY
             } else {
-                (self.blocks_passed as f64).log2() - self.cfg.eps_log2 as f64
+                (t.blocks_passed as f64).log2() - self.cfg.eps_log2 as f64
             },
-            bytes_out: self.bytes_out,
+            bytes_out: t.total_m / 8,
             bytes_available: self.out.len(),
-            grade: (self.total_m > 0).then_some(Grade::Trng),
+            grade: (t.total_m > 0 && self.failures == 0).then_some(Grade::Trng),
             halted: self.halted,
         }
     }
@@ -435,6 +523,7 @@ impl<S: SeedSource> Generator<S> {
     }
 
     fn note_failure(&mut self) {
+        self.failures += 1;
         self.consecutive_failures += 1;
         if self.consecutive_failures >= self.cfg.max_consecutive_failures && !self.halted {
             self.halted = true;
@@ -444,30 +533,81 @@ impl<S: SeedSource> Generator<S> {
         }
     }
 
-    /// A frame-level failure: drop the pending frame and the partial block.
-    fn frame_failure(&mut self, ev: HealthEvent) {
-        self.pending = None;
+    fn drop_partial_block(&mut self) {
         if !self.block.symbols.is_empty() {
             self.blocks_dropped += 1;
             self.block_id += 1;
         }
         self.block.reset();
+    }
+
+    /// A frame-level failure: drop the pending frame and the partial block, and take a fresh
+    /// signal estimate before the next symbols.
+    fn frame_failure(&mut self, ev: HealthEvent) {
+        self.pending = None;
+        self.est_ok = false;
+        self.drop_partial_block();
         self.events.push(ev);
         self.note_failure();
     }
 
+    /// Undo every block completed in the current pair and drop the partial block.
+    fn rollback(&mut self, snap: Totals) {
+        self.out[snap.out_len..].zeroize();
+        self.out.truncate(snap.out_len);
+        self.blocks_dropped += self.tot.blocks_passed - snap.blocks_passed;
+        self.tot = snap;
+        self.drop_partial_block();
+        self.est_ok = false;
+    }
+
+    fn store_prev(&mut self, a: &RawFrame, b: &RawFrame) {
+        for (j, &i) in self.clean_idx.iter().enumerate() {
+            self.prev[2 * j] = a.samples[i as usize];
+            self.prev[2 * j + 1] = b.samples[i as usize];
+        }
+        self.has_prev = true;
+    }
+
     fn process_pair(&mut self, a: &RawFrame, b: &RawFrame, fno: u64) -> Result<(), FeedError> {
         let (black, white) = (self.cal.black_level as i32, self.cal.white_level);
+        let range2 = self.bin_table.len() as i32 - 1;
         let (sa, sb) = (&a.samples, &b.samples);
         let clip = |v: u16| v == 0 || v >= white;
-        let (mut clipped, mut same, mut usable) = (0usize, 0usize, 0usize);
-        for &i in &self.clean_idx {
+        let (mut clipped, mut same, mut usable, mut moved, mut checked) = (0usize, 0, 0, 0, 0);
+        // Per row band: n, sum x, sum y, sum xy, sum xx, sum yy of (previous d, this d).
+        let mut corr = vec![[0f64; 6]; self.bands.len()];
+        let mut band = 0;
+        for (j, &i) in self.clean_idx.iter().enumerate() {
+            while band + 1 < self.bands.len() && j >= self.bands[band + 1] {
+                band += 1;
+            }
             let (va, vb) = (sa[i as usize], sb[i as usize]);
             if clip(va) || clip(vb) {
                 clipped += 1;
-            } else {
-                usable += 1;
-                same += (va == vb) as usize;
+                continue;
+            }
+            usable += 1;
+            same += (va == vb) as usize;
+            let (pa, pb) = (self.prev[2 * j], self.prev[2 * j + 1]);
+            if !self.has_prev || clip(pa) || clip(pb) {
+                continue;
+            }
+            let s2p = (pa as i32 + pb as i32 - 2 * black).clamp(0, range2);
+            // Standardized by the model sd, so a few bright pixels do not dominate the sum.
+            let z = self.inv_sd[s2p as usize] as f64;
+            let (x, y) = (z * (pb as f64 - pa as f64), z * (vb as f64 - va as f64));
+            let c = &mut corr[band];
+            c[0] += 1.0;
+            c[1] += x;
+            c[2] += y;
+            c[3] += x * y;
+            c[4] += x * x;
+            c[5] += y * y;
+            if self.est_ok {
+                let s2c = va as i32 + vb as i32 - 2 * black;
+                checked += 1;
+                moved += ((s2c - s2p).unsigned_abs() > self.motion_thr[s2p as usize]) as usize;
             }
         }
         let total = self.clean_idx.len() as f64;
@@ -484,51 +624,98 @@ impl<S: SeedSource> Generator<S> {
             self.frame_failure(HealthEvent::DuplicateFrame { frame: fno, kind });
             return Ok(());
         }
+        for (bi, c) in corr.iter().enumerate() {
+            let r = pearson(c);
+            if c[0] >= 2.0 && r.abs() > self.cfg.reuse_min_corr.max(6.0 / c[0].sqrt()) {
+                let kind = DuplicateKind::Correlated { band: bi, corr: r };
+                self.frame_failure(HealthEvent::DuplicateFrame { frame: fno, kind });
+                return Ok(());
+            }
+        }
+        let moved_frac = moved as f64 / checked.max(1) as f64;
+        if moved_frac > self.cfg.max_motion_fraction {
+            self.frame_failure(HealthEvent::SceneChange {
+                frame: fno,
+                fraction: moved_frac,
+            });
+            return Ok(());
+        }
+        if !self.est_ok {
+            // No independent signal estimate yet: this pair only primes it.
+            self.store_prev(a, b);
+            self.est_ok = true;
+            return Ok(());
+        }
+
+        let snap = Totals {
+            out_len: self.out.len(),
+            ..self.tot.clone()
+        };
+        let mut result = Ok(());
+        let mut failed = false;
         for j in 0..self.clean_idx.len() {
             let i = self.clean_idx[j] as usize;
             let (va, vb) = (sa[i], sb[i]);
-            if clip(va) || clip(vb) {
+            let (pa, pb) = (self.prev[2 * j], self.prev[2 * j + 1]);
+            if clip(va) || clip(vb) || clip(pa) || clip(pb) {
                 continue;
             }
-            let s2 = va as i32 + vb as i32 - 2 * black;
-            if s2 < 0 {
+            let s2p = pa as i32 + pb as i32 - 2 * black;
+            if s2p < 0 {
                 continue;
             }
-            let bin = self.bin_table[s2 as usize];
+            let bin = self.bin_table[s2p as usize];
             if bin == SKIP {
+                continue;
+            }
+            let s2c = va as i32 + vb as i32 - 2 * black;
+            if (s2c - s2p).unsigned_abs() > self.motion_thr[s2p as usize] {
                 continue;
             }
             let d = vb as i32 - va as i32;
             let q = (d as f64 * self.inv_step).round() as i32;
             let blk = &mut self.block;
             blk.symbols.push((q as u16) & self.sym_mask);
+            blk.sym_bin.push(bin);
             blk.raw.push(va);
             blk.raw.push(vb);
             let acc = &mut blk.bins[bin as usize];
             acc.n += 1;
-            acc.sum_s2 += s2 as u64;
+            acc.sum_s2 += s2c.max(0) as u64;
             acc.sum_d += d as i64;
             acc.sum_d2 += (d as i64 * d as i64) as u64;
             if blk.symbols.len() == self.cfg.block_symbols {
-                self.finish_block()?;
-                if self.halted {
-                    return Ok(());
+                match self.finish_block() {
+                    Ok(BlockOutcome::Passed) => {}
+                    Ok(BlockOutcome::Failed) => {
+                        failed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        failed = true;
+                        result = Err(e);
+                        break;
+                    }
                 }
             }
         }
-        Ok(())
+        if failed {
+            self.rollback(snap);
+        }
+        self.store_prev(a, b);
+        result
     }
 
-    fn h_bin(&mut self, bin: usize, gidx: u32) -> f64 {
+    /// Model `h` of bin `bin` at gain `g_cal * gi / 64`.
+    fn h_at(&mut self, bin: usize, gi: u32) -> f64 {
         let (cal, bits) = (&self.cal, self.cfg.symbol_bits);
-        let h = *self.h_cache.entry((bin, gidx)).or_insert_with(|| {
-            let g = cal.ptc_slope * (1.0 - gidx as f64 / 64.0);
+        *self.h_cache.entry((bin, gi)).or_insert_with(|| {
+            let g = cal.ptc_slope * gi as f64 / 64.0;
             model::h_diff(model::bin_lo(bin), g, cal.gain_step, bits)
-        });
-        h.min(self.cal.h_bound)
+        })
     }
 
-    fn finish_block(&mut self) -> Result<(), FeedError> {
+    fn finish_block(&mut self) -> Result<BlockOutcome, FeedError> {
         let id = self.block_id;
         self.block_id += 1;
         let (g, o) = (self.cal.ptc_slope, self.cal.ptc_intercept);
@@ -557,13 +744,30 @@ impl<S: SeedSource> Generator<S> {
                 signal_dn: s_all / n_all.max(1.0),
             });
         } else {
-            // Fano factor: shot-noise variance over the Poisson prediction.
+            // Fano factor: shot-noise variance over the Poisson prediction, pooled ...
             let fano = pts.iter().map(|p| p.2 * (p.1 - o)).sum::<f64>() / shot_den;
             if (fano - 1.0).abs() > self.cfg.fano_tolerance {
                 fails.push(HealthEvent::Fano {
                     block: id,
                     factor: fano,
                 });
+            }
+            // ... and per bin where the bin is large enough to say (6 sd of the variance
+            // estimate, or the tolerance, whichever is wider).
+            for p in pts
+                .iter()
+                .filter(|p| p.2 >= self.cfg.bin_fano_min_count as f64)
+            {
+                let shot = g * p.0;
+                let f = (p.1 - o) / shot;
+                let sd = p.1 * (2.0 / (p.2 - 1.0)).sqrt() / shot;
+                if (f - 1.0).abs() > self.cfg.fano_tolerance.max(6.0 * sd) {
+                    fails.push(HealthEvent::BinFano {
+                        block: id,
+                        signal_dn: p.0,
+                        factor: f,
+                    });
+                }
             }
             // Photon-transfer slope: fitted when the block spans enough signal, else anchored.
             let smin = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
@@ -604,44 +808,79 @@ impl<S: SeedSource> Generator<S> {
             });
         }
 
-        // Live min-entropy: the model at each bin's lower edge, with the lower of the calibrated
-        // and measured gain (rounded down to 1/64 steps), capped by the assessed bound.
-        let ratio = (g_measured / g).clamp(0.0, 1.0);
-        let gidx = ((1.0 - ratio) * 64.0).ceil().min(63.0) as u32;
-        let mut k_raw = 0.0;
-        let mut h_test = f64::INFINITY;
-        for b in 0..model::NBINS {
-            let n = self.block.bins[b].n;
+        // Live min-entropy: the model at each bin's lower edge, the lowest of the values at the
+        // calibrated gain and at the measured gain (on the 1/64 grid either side of it), capped
+        // by the assessed bound. `h` falls with the gain when g < step and rises when g >= step,
+        // so neither gain is the conservative one in general.
+        let ratio = if g_measured.is_finite() {
+            (g_measured / g).clamp(1.0 / 64.0, 2.0)
+        } else {
+            1.0
+        };
+        let (gi_lo, gi_hi) = ((64.0 * ratio).floor() as u32, (64.0 * ratio).ceil() as u32);
+        let mut h_of = [0f64; model::NBINS];
+        let (mut k_raw, mut k_tested) = (0.0, 0.0);
+        let counts: Vec<u32> = self.block.bins.iter().map(|a| a.n).collect();
+        for (b, (&n, h_b)) in counts.iter().zip(h_of.iter_mut()).enumerate() {
             if n == 0 {
                 continue;
             }
-            let h = self.h_bin(b, gidx);
+            let h = self
+                .h_at(b, 64)
+                .min(self.h_at(b, gi_lo.max(1)))
+                .min(self.h_at(b, gi_hi.max(1)))
+                .min(self.cal.h_bound);
+            *h_b = h;
             k_raw += n as f64 * h;
-            h_test = h_test.min(h);
-        }
-        let k = self.cfg.safety * k_raw;
-
-        // SP 800-90B tests at the model's (pre-safety) per-symbol bound.
-        if h_test.is_finite() && h_test > 0.0 {
-            let syms = &self.block.symbols;
-            let c = health::rct_cutoff(h_test);
-            if let Some(run) = health::repetition_count(syms, c) {
-                fails.push(HealthEvent::RepetitionCount {
-                    block: id,
-                    run,
-                    cutoff: c,
-                });
-            }
-            let c = health::apt_cutoff(h_test, health::APT_WINDOW);
-            if let Some(count) = health::adaptive_proportion(syms, health::APT_WINDOW, c) {
-                fails.push(HealthEvent::AdaptiveProportion {
-                    block: id,
-                    count,
-                    cutoff: c,
-                });
+            if n as usize >= self.cfg.min_bin_count {
+                k_tested += n as f64 * h;
             }
         }
+        if k_raw > 0.0 && k_tested < self.cfg.min_tested_fraction * k_raw {
+            fails.push(HealthEvent::Untested {
+                block: id,
+                fraction: k_tested / k_raw,
+            });
+        }
 
+        // SP 800-90B tests per class of credited h (half-bit classes), each at its class's
+        // lowest h, so a few dim symbols do not set the cutoff for the bright bulk.
+        let class_of = |h: f64| (h * H_CLASSES_PER_BIT).floor().max(0.0) as usize;
+        let nclass = class_of(16.0) + 1;
+        let mut class_h = vec![f64::INFINITY; nclass];
+        for (b, &h) in h_of.iter().enumerate() {
+            if self.block.bins[b].n > 0 {
+                let c = class_of(h).min(nclass - 1);
+                class_h[c] = class_h[c].min(h);
+            }
+        }
+        let mut seqs: Vec<Vec<u16>> = vec![Vec::new(); nclass];
+        for (&s, &b) in self.block.symbols.iter().zip(&self.block.sym_bin) {
+            seqs[class_of(h_of[b as usize]).min(nclass - 1)].push(s);
+        }
+        for (seq, &h) in seqs.iter_mut().zip(&class_h) {
+            if h.is_finite() && h > 0.0 {
+                let c = health::rct_cutoff(h);
+                if let Some(run) = health::repetition_count(seq, c) {
+                    fails.push(HealthEvent::RepetitionCount {
+                        block: id,
+                        run,
+                        cutoff: c,
+                    });
+                }
+                let c = health::apt_cutoff(h, health::APT_WINDOW);
+                if let Some(count) = health::adaptive_proportion(seq, health::APT_WINDOW, c) {
+                    fails.push(HealthEvent::AdaptiveProportion {
+                        block: id,
+                        count,
+                        cutoff: c,
+                    });
+                }
+            }
+            seq.zeroize();
+        }
+
+        let k = self.cfg.safety * k_raw - self.leak_bits;
         let m = toeplitz::output_len(k, self.cfg.eps_log2);
         if fails.is_empty() && m == 0 {
             let needed = 2.0 * self.cfg.eps_log2 as f64;
@@ -656,17 +895,32 @@ impl<S: SeedSource> Generator<S> {
             self.events.extend(fails);
             self.block.reset();
             self.note_failure();
-            return Ok(());
+            return Ok(BlockOutcome::Failed);
         }
-        self.extract_block(id, k, m)?;
+        let r = self.extract_block(id, k, m);
         self.block.reset();
-        self.consecutive_failures = 0;
-        Ok(())
+        match r {
+            Ok(()) => {
+                self.consecutive_failures = 0;
+                Ok(BlockOutcome::Passed)
+            }
+            Err(e) => {
+                self.blocks_dropped += 1;
+                Err(e)
+            }
+        }
     }
 
     fn extract_block(&mut self, id: u64, k: f64, m: usize) -> Result<(), FeedError> {
         let bits = self.cfg.symbol_bits as usize;
         let n = self.block.symbols.len() * bits;
+        let sw = toeplitz::seed_bits(n, m).div_ceil(64);
+        let mut seed_bytes = vec![0u8; sw * 8];
+        self.seed.fill(&mut seed_bytes).map_err(FeedError::Seed)?;
+        let seed: Vec<u64> = seed_bytes
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect();
         let mut x = vec![0u64; n.div_ceil(64) + 1];
         for (i, &s) in self.block.symbols.iter().enumerate() {
             let (w, off) = (i * bits / 64, i * bits % 64);
@@ -675,25 +929,19 @@ impl<S: SeedSource> Generator<S> {
                 x[w + 1] |= (s as u64) >> (64 - off);
             }
         }
-        let sw = toeplitz::seed_bits(n, m).div_ceil(64);
-        let mut seed_bytes = vec![0u8; sw * 8];
-        self.seed.fill(&mut seed_bytes).map_err(FeedError::Seed)?;
-        let seed: Vec<u64> = seed_bytes
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-            .collect();
         let mut y = toeplitz::extract(&seed, &x, n, m);
+        let t = &mut self.tot;
         for (wi, &word) in y.iter().enumerate() {
             let nb = (m - 64 * wi).min(64) as u32;
-            let mut v = (self.bit_acc as u128) | ((word as u128) << self.bit_n);
-            let mut total = self.bit_n + nb;
+            let mut v = (t.bit_acc as u128) | ((word as u128) << t.bit_n);
+            let mut total = t.bit_n + nb;
             while total >= 8 {
                 self.out.push(v as u8);
                 v >>= 8;
                 total -= 8;
             }
-            self.bit_acc = v as u64;
-            self.bit_n = total;
+            t.bit_acc = v as u64;
+            t.bit_n = total;
         }
         let claim = BlockClaim {
             block: id,
@@ -702,13 +950,12 @@ impl<S: SeedSource> Generator<S> {
             m,
             eps_log2: self.cfg.eps_log2,
         };
-        self.last = Some(claim);
-        self.blocks_passed += 1;
-        self.min_k = self.min_k.min(k);
-        self.min_m = self.min_m.min(m);
-        self.total_k += k;
-        self.total_m += m as u64;
-        self.bytes_out = self.total_m / 8;
+        t.last = Some(claim);
+        t.blocks_passed += 1;
+        t.min_k = t.min_k.min(k);
+        t.min_m = t.min_m.min(m);
+        t.total_k += k;
+        t.total_m += m as u64;
         x.zeroize();
         y.zeroize();
         Ok(())
@@ -718,9 +965,43 @@ impl<S: SeedSource> Generator<S> {
 impl<S: SeedSource> Drop for Generator<S> {
     fn drop(&mut self) {
         self.out.zeroize();
-        self.bit_acc.zeroize();
+        self.tot.bit_acc.zeroize();
+        self.prev.zeroize();
         self.block.reset();
     }
+}
+
+/// Start offsets into `clean_idx` of row bands holding at least `min_px` clean pixels each
+/// (whole image rows; a short last band joins the one before it).
+fn row_bands(clean_idx: &[u32], w: usize, min_px: usize) -> Vec<usize> {
+    let mut bands = vec![0usize];
+    let mut row = usize::MAX;
+    for (j, &i) in clean_idx.iter().enumerate() {
+        let r = i as usize / w;
+        if r != row {
+            row = r;
+            if j - bands[bands.len() - 1] >= min_px {
+                bands.push(j);
+            }
+        }
+    }
+    if bands.len() > 1 && clean_idx.len() - bands[bands.len() - 1] < min_px {
+        bands.pop();
+    }
+    bands
+}
+
+fn pearson(s: &[f64; 6]) -> f64 {
+    let [n, sx, sy, sxy, sxx, syy] = *s;
+    if n < 2.0 {
+        return 0.0;
+    }
+    let cov = sxy - sx * sy / n;
+    let (vx, vy) = (sxx - sx * sx / n, syy - sy * sy / n);
+    if vx <= 0.0 || vy <= 0.0 {
+        return 0.0;
+    }
+    cov / (vx * vy).sqrt()
 }
 
 #[cfg(test)]
@@ -740,7 +1021,7 @@ mod tests {
         sensor.vignette = 0.8; // a 5x signal span: the slope is fitted, not anchored
         let mut gen = Generator::new(cal, Config::default(), TestSeed(Rng::new(1))).unwrap();
         let mut rng = Rng::new(42);
-        for _ in 0..8 {
+        for _ in 0..10 {
             gen.feed(sensor.frame(1000.0, &mut rng)).unwrap();
         }
         let r = gen.report();
@@ -750,10 +1031,11 @@ mod tests {
         let last = r.last.unwrap();
         assert_eq!(last.n, 4096 * 8);
         assert_eq!(last.m, (last.k - 128.0).floor() as usize);
-        // Shot-noise model at 200..1000 DN gives 3.4..4.4 bits; credited at half.
+        // Shot-noise model at 200..1000 DN gives 3.4..4.4 bits; credited at half, at the signal
+        // lower bound, less the 17-bit leak deduction.
         let per_symbol = last.k / 4096.0;
         assert!(
-            (1.5..2.3).contains(&per_symbol),
+            (1.4..2.2).contains(&per_symbol),
             "k per symbol {per_symbol}"
         );
         assert_eq!(r.bytes_available as u64, r.total_m / 8);
@@ -766,7 +1048,45 @@ mod tests {
         assert!((0.48..0.52).contains(&frac), "ones fraction {frac}");
     }
 
-    /// Each failure mode raises its typed event and produces no output.
+    /// Regression (review): pixels with no shot signal were credited from their own noisy
+    /// mean. Frames whose clean plane is 75 % dark (read noise only) and 25 % lit must not be
+    /// credited more than the lit pixels' model entropy.
+    #[test]
+    fn dark_pixels_get_no_credit() {
+        let (mut sensor, cal) = fixture();
+        sensor.vignette = 0.0;
+        let red = sensor.cfa.phase_of(crate::frame::Plane::R);
+        let (w, h) = (sensor.width as usize, sensor.height as usize);
+        let lit = |x: usize| (x / 2) % 4 == 0;
+        let mut gen =
+            Generator::new(cal.clone(), Config::default(), TestSeed(Rng::new(3))).unwrap();
+        let mut rng = Rng::new(9);
+        for _ in 0..40 {
+            let dark = sensor.frame(0.0, &mut rng);
+            let mut f = sensor.frame(1000.0, &mut rng);
+            for (i, v) in f.samples.iter_mut().enumerate() {
+                if !lit(i % w) {
+                    *v = dark.samples[i];
+                }
+            }
+            gen.feed(f).unwrap();
+        }
+        let lit_red = (0..w * h)
+            .filter(|&i| 2 * ((i / w) % 2) + (i % w) % 2 == red && lit(i % w))
+            .count() as f64;
+        let r = gen.report();
+        let pairs = r.pairs as f64;
+        let h_lit = model::h_diff(1000.0, cal.ptc_slope, cal.gain_step, 8);
+        let k_model = r.total_k / Config::default().safety;
+        assert!(r.blocks_passed > 0, "{r:?}");
+        assert!(
+            k_model <= pairs * lit_red * h_lit,
+            "credited {k_model} bits from at most {} bits of lit-pixel entropy",
+            pairs * lit_red * h_lit
+        );
+    }
+
+    /// Each failure mode raises its typed event, produces no output, and costs grade 0.
     #[test]
     fn health_tests_trip_on_bad_input() {
         let (sensor, cal) = fixture();
@@ -788,8 +1108,53 @@ mod tests {
             }
         )));
 
-        // Stuck: the second frame is the first plus one comb step everywhere.
+        // Regression (review): a replay older than the old 16-frame window was credited again.
         let mut g = new_gen();
+        let fs: Vec<RawFrame> = (0..18).map(|_| sensor.frame(1000.0, &mut rng)).collect();
+        for f in &fs {
+            g.feed(f.clone()).unwrap();
+        }
+        let passed = g.report().blocks_passed;
+        assert!(passed > 0 && g.drain_events().is_empty());
+        g.feed(fs[0].clone()).unwrap();
+        g.feed(fs[1].clone()).unwrap();
+        assert_eq!(g.report().blocks_passed, passed);
+        assert!(has(&g.drain_events(), |e| matches!(
+            e,
+            HealthEvent::DuplicateFrame {
+                kind: DuplicateKind::Exact,
+                ..
+            }
+        )));
+        assert_eq!(g.report().grade, None);
+
+        // Regression (review): a frame whose top half reuses an earlier frame's samples shares
+        // that frame's noise with the previous pair.
+        let mut g = new_gen();
+        let fs: Vec<RawFrame> = (0..4).map(|_| sensor.frame(1000.0, &mut rng)).collect();
+        let mut f3 = fs[3].clone();
+        let half = f3.samples.len() / 2;
+        f3.samples[..half].copy_from_slice(&fs[1].samples[..half]);
+        for f in [&fs[0], &fs[1], &fs[2], &f3] {
+            g.feed(f.clone()).unwrap();
+        }
+        let ev = g.drain_events();
+        assert!(
+            has(&ev, |e| matches!(
+                e,
+                HealthEvent::DuplicateFrame {
+                    kind: DuplicateKind::Correlated { .. },
+                    ..
+                }
+            )),
+            "{ev:?}"
+        );
+
+        // Stuck: the second frame is the first plus one comb step everywhere (after a pair that
+        // primes the signal estimate).
+        let mut g = new_gen();
+        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
         let a = sensor.frame(1000.0, &mut rng);
         let mut b = a.clone();
         b.samples.iter_mut().for_each(|v| *v += 14);
@@ -805,6 +1170,7 @@ mod tests {
             HealthEvent::AdaptiveProportion { .. }
         )));
         assert!(has(&ev, |e| matches!(e, HealthEvent::Fano { .. })));
+        assert_eq!(g.report().total_m, 0);
 
         // Dither after the digital gain fills the comb.
         let mut g = new_gen();
@@ -850,5 +1216,37 @@ mod tests {
             e,
             HealthEvent::SettingsMismatch { field: "iso", .. }
         )));
+    }
+
+    /// Regression (review): a seed-source error left the block full, so no block ever
+    /// completed again. After one failure the generator must keep producing output.
+    #[test]
+    fn recovers_after_a_seed_failure() {
+        struct FailOnce(bool, Rng);
+        impl SeedSource for FailOnce {
+            fn fill(&mut self, buf: &mut [u8]) -> Result<(), SeedError> {
+                if std::mem::take(&mut self.0) {
+                    return Err(SeedError);
+                }
+                buf.iter_mut().for_each(|b| *b = self.1.next_u64() as u8);
+                Ok(())
+            }
+        }
+        let (sensor, cal) = fixture();
+        let mut gen = Generator::new(cal, Config::default(), FailOnce(true, Rng::new(5))).unwrap();
+        let mut rng = Rng::new(11);
+        let mut seed_errors = 0;
+        for _ in 0..10 {
+            match gen.feed(sensor.frame(1000.0, &mut rng)) {
+                Err(FeedError::Seed(_)) => seed_errors += 1,
+                r => {
+                    r.unwrap();
+                }
+            }
+        }
+        let r = gen.report();
+        assert_eq!(seed_errors, 1);
+        assert!(r.blocks_passed >= 2 && r.total_m > 0, "{r:?}");
+        assert_eq!(r.failures, 0);
     }
 }

@@ -124,6 +124,9 @@ pub enum DuplicateKind {
     Exact,
     /// The two frames of a pair agree on this fraction of usable pixels.
     NearIdentical { fraction: f64 },
+    /// In one row band, the pair difference correlates with the previous pair's difference: the
+    /// frame reuses samples of an earlier frame (stale rows, tearing).
+    Correlated { band: usize, corr: f64 },
 }
 
 /// A health-test failure. Every failure drops the block it touches.
@@ -140,6 +143,12 @@ pub enum HealthEvent {
     },
     /// Too many clipped (at black or white) pixels in a pair.
     Clipping {
+        frame: u64,
+        fraction: f64,
+    },
+    /// Too many pixels whose signal moved between the previous pair and this one: the scene or
+    /// the camera is not still, so the per-pixel signal estimate does not hold.
+    SceneChange {
         frame: u64,
         fraction: f64,
     },
@@ -164,6 +173,18 @@ pub enum HealthEvent {
     Fano {
         block: u64,
         factor: f64,
+    },
+    /// One well-populated signal bin's Fano factor is out of tolerance.
+    BinFano {
+        block: u64,
+        signal_dn: f64,
+        factor: f64,
+    },
+    /// Bins too small for the Fano and photon-transfer checks carry too much of the credit.
+    Untested {
+        block: u64,
+        /// Share of the block's credit in tested bins.
+        fraction: f64,
     },
     /// Shot noise below read noise: the block is too dark for a lit-sensor claim.
     SignalTooLow {

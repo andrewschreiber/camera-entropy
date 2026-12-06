@@ -12,7 +12,8 @@ Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4
    - **clean planes:** per Bayer phase, the mean |correlation| of pair differences with same-plane
      neighbours (green: also the diagonal other-green) must be at most 0.03;
    - **gain step:** the spacing of the digital-gain comb;
-   - **photon transfer:** a weighted fit of `var = intercept + slope·S` over 1/8-octave signal bins;
+   - **photon transfer:** a weighted fit of `var = intercept + slope·S` over 1/8-octave signal bins.
+     Each pair's per-bin mean difference is removed first, so flicker does not raise the slope;
    - **pixel mask:** a pixel is masked when the mean over levels of observed/predicted variance is
      outside [0.5, 3.0];
    - **`h_bound`:** the model's `h` at the brightest calibrated bin, optionally capped by an
@@ -22,11 +23,16 @@ Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4
 3. **`Generator::new(cal, Config, seed_source)`**, then `feed(frame)`, `read(&mut buf)`,
    `report()`, `drain_events()`:
    - Frames pair in arrival order (disjoint pairs).
-   - Each clean, unmasked, unclipped pixel gives the symbol `round((v1 − v0)/step) mod 2^8`.
+   - Each pixel's signal is estimated from the **previous** pair, never from the pair it
+     credits. The first pair (and the first after any failure) only primes the estimate.
+   - Each clean, unmasked pixel gives the symbol `round((v1 − v0)/step) mod 2^8` when its four
+     values are unclipped, its signal lower bound is usable, and its signal did not move.
    - Symbols fill blocks of 4096.
    - Each block is health-tested, credited `k`, and Toeplitz-hashed to
      `m = ⌊k − 2·log2(1/ε)⌋` bits with a fresh seed from the `SeedSource`. `OsSeed` is
-     `getrandom`.
+     `getrandom`. `ε` is 2⁻⁶⁴ or 2⁻¹²⁸ (`Config::new` refuses other values).
+   - Any failure discards every block the current pair completed. A failed pair's frames
+     never reach the output.
 4. **`Report`** gives the last block's claim (`n, k, m, ε`), the minimum and total `k` and `m`, the
    blocks passed and dropped, the union bound, the output bytes, the grade, and the halt state.
 
@@ -42,24 +48,38 @@ The symbol is `q1 − q0 mod 2^B`. Its most likely value has probability `Σ_a f
 model against `tools/otp-entropy/scripts/cam_bound.py`: 0.055 / 1.680 / 2.167 bits dark, and
 2.681 / 4.388 / 5.184 bits lit at 100 / 1000 / 3000 DN.
 
-Per block, `k = safety × Σ_bins n_b · min(h(bin lower edge, g_model), h_bound)`. In this formula:
+Per block, `k = safety × Σ_bins n_b · min(h(bin lower edge, g), h_bound) − leak`. In this formula:
+- the bin is that of the pixel's signal lower bound `S_prev − 3·sqrt((o + g·S_prev)/2)`, where
+  `S_prev` is the previous pair's two-frame mean (independent of the credited difference);
+- `h(·, g)` is the lowest of the model at the calibrated gain and at the measured gain (the
+  1/64 grid points either side). `h` falls with `g` when `g < step` and rises when `g ≥ step`;
 - `safety` is 0.5;
-- `g_model = min(calibrated, measured)` slope, rounded down to 1/64 of the calibrated slope.
+- `leak = ⌈log2(n + 1)⌉ + 1` bits (17 at `n = 32768`) pays for what the published `m` and the
+  pass/fail outcome reveal.
+
+Pixels are not used when the estimate plus 5 single-frame sd exceeds 90 % of `white − black`
+(clipping, full-well nonlinearity), or when the current pair's mean differs from the estimate by
+more than 5 sd (motion).
 
 ### Health tests (every block; any failure drops the block and raises a `HealthEvent`)
 
 | Test | Rule |
 |---|---|
-| SP 800-90B RCT | `C = 1 + ⌈20/H⌉`, on the 8-bit symbols |
-| SP 800-90B APT | `W = 512`, binomial cutoff at α = 2⁻²⁰ (Table 2 known answers in the tests) |
+| SP 800-90B RCT | `C = 1 + ⌈20/H⌉`, per half-bit class of credited `h`, at the class's lowest `h` |
+| SP 800-90B APT | `W = 512`, binomial cutoff at α = 2⁻²⁰, per class with ≥ 512 symbols (Table 2 known answers in the tests) |
 | Photon transfer | slope within calibrated ±25 % (fitted if the block spans ≥ 4× in signal, else anchored) |
-| Fano factor | `(var − intercept)/(g·S)` pooled over bins, within 1 ± 0.25 |
+| Fano factor | `(var − intercept)/(g·S)` pooled over bins, within 1 ± 0.25; and per bin of ≥ 128 symbols, within 1 ± max(0.25, 6 sd) |
+| Coverage | bins of ≥ 32 symbols (the tested ones) carry ≥ 75 % of the credit |
 | Signal | shot-noise variance must exceed read-noise variance (lit sensor) |
 | Comb | estimated comb step within calibrated ±5 % |
-| Frame duplicate | exact hash match among the last 16 frames, or a pair with > 90 % equal pixels |
+| Frame duplicate | exact hash match against every frame of the session, or a pair with > 90 % equal pixels |
+| Frame reuse | per row band (≥ 1024 pixels), the standardized pair difference correlates with the previous pair's by at most max(0.1, 6/√n) |
+| Scene change | ≤ 1 % of pixels moved (> 5 sd) since the previous pair |
 | Settings / clipping | geometry, CFA, levels, ISO, exposure equal to the calibration; ≤ 5 % clipped pixels |
 
 After 16 consecutive failures, the generator halts (`HealthEvent::Halted`) until `reset_halt()`.
+A seed-source error returns `FeedError::Seed`, discards the pair's output, and leaves the
+generator usable.
 
 ### Toeplitz extractor (`toeplitz.rs`, `gf2.rs`)
 
@@ -88,7 +108,7 @@ The phone throughput is not measured.
 
 ## Tests
 
-`cargo test -p vernam-entropy --release` runs 9 tests and 1 doctest:
+`cargo test -p vernam-entropy --release` runs 11 tests and 1 doctest:
 - Toeplitz equals the naive reference;
 - the output-length formula;
 - the 90B cutoffs;
@@ -98,8 +118,10 @@ The phone throughput is not measured.
 - calibration recovers a synthetic sensor (red-only clean plane, step, slope, intercept, read
   noise, dead pixels masked, round trip);
 - an end-to-end run on Poisson + Gaussian frames;
-- the health trips on duplicate, stuck, dithered, constant-variance and mismatched-setting
-  frames.
+- the health trips on duplicate, replayed (older than 16 frames), half-reused, stuck,
+  dithered, constant-variance and mismatched-setting frames, and the loss of grade 0;
+- regression: frames that are 75 % dark get no more credit than their lit pixels carry;
+- regression: the generator keeps producing output after a seed-source error.
 
 The `synth` feature exposes the synthetic sensor (`synth::Sensor`, `synth::Rng`).
 
@@ -112,12 +134,20 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
    more credit than 8 bits.
 2. **"h per symbol from the live model":**
    - Shot noise only (lit sensor), with the worst case over the grid offset.
-   - Evaluated at each 1/8-octave signal bin's lower edge, with the lower of the calibrated and
-     measured slopes.
+   - Evaluated at the lower edge of the 1/8-octave bin of each pixel's signal lower bound. The
+     bound comes from the previous pair, so the credit never depends on the credited samples.
+     Each pixel's true signal is below its bound with probability about 0.13 % (z = 3). Those
+     few pixels are credited at most a few bins high. I count this as covered by the safety
+     factor, not as a formal bound.
+   - The lowest of the model at the calibrated and the measured gain.
+   - `k` also loses `⌈log2(n + 1)⌉ + 1` bits for the leakage of `m` and the pass/fail outcome.
 3. **"Assessed bound":**
    - The model at the brightest calibrated signal bin, so live accounting never extrapolates
      the fit upward.
    - An external SP 800-90B figure can lower it (`assessed_bound`).
+   - Without `assessed_bound`, it is the same model, not an independent assessment. It cannot
+     catch a pipeline that injects pseudo-noise following the photon-transfer curve; no
+     statistical test on the output can.
 4. **Lit only:**
    - A block whose shot-noise variance is below the read-noise variance fails with
      `SignalTooLow`.
@@ -126,28 +156,42 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
 5. **Photon-transfer check:**
    - The slope is fitted when the block spans at least 4× in signal over at least 3 bins.
    - Otherwise it is anchored to the calibrated intercept. It then equals `g × Fano`, so the
-     two checks coincide.
+     two checks coincide. In one signal band, extra non-shot noise can hide a lower gain
+     (for example 0.8·g plus extra noise reads as Fano ≈ 1). No single-level test can tell them
+     apart; the over-credit is about 0.16 bit per symbol, inside the safety factor.
    - Fano is Sanguinetti's `Var(c)/(ζc)` in electrons, i.e. `(var − intercept)/(g·S)`.
 6. **RCT/APT `H`:**
-   - `H` is the lowest model `h` (before the safety factor) among the block's bins. That is the
-     tightest cutoff whose false-alarm rate is still at most α when the model holds.
+   - The symbols are split into half-bit classes of credited `h` (before the safety factor).
+     Each class is tested as its own sequence at its lowest `h`, so a few dim symbols do not
+     loosen the cutoff for the bright bulk. APT runs on classes with at least 512 symbols.
    - The tests run per block, not continuously across blocks.
 7. **Comb check:**
    - A dither added after the digital gain fills the comb, so the estimated step is 1 and the
      block fails.
    - A dither before the gain keeps the comb. The photon-transfer and Fano checks catch it.
-8. **Frame-duplicate check:** an exact 64-bit hash over the used samples (last 16 frames), plus
-   a near-identical pair test (> 90 % equal pixels).
+8. **Frame-duplicate check:**
+   - An exact 64-bit hash over the used samples, against every frame of the session (8 bytes
+     per frame; a session of 10⁶ frames holds about 8 MB plus set overhead).
+   - A near-identical pair test (> 90 % equal pixels).
+   - A reuse test against the previous pair only (row-band correlation). A frame that reuses
+     samples from two or more pairs back is not detected.
 9. **Checks beyond the spec:**
    - settings mismatch against the calibration;
    - clipping (> 5 % of pixels at code 0 or ≥ white);
+   - scene change (> 1 % of pixels moved since the previous pair). The claim assumes a still
+     scene: a pixel that moved by less than 5 sd is still credited from its old estimate;
+   - per-bin Fano and coverage (see the table);
    - a halt after 16 consecutive failures.
 10. **Failure scope:**
     - A frame-level failure drops the pending frame and the partial block.
-    - A block-level failure drops that block only.
+    - A block-level failure discards every block the same pair completed, and the partial
+      block.
+    - After any failure, the next pair only primes the signal estimate.
 11. **Grade:**
-    - Dropped blocks produce no bytes, so every output byte comes from a block that passed.
-      `Report.grade` is `Some(Grade::Trng)` once bytes exist.
+    - "Grade 0 only if every block passed" is read per session. `Report.grade` is
+      `Some(Grade::Trng)` only when bytes exist and no health test failed in the session
+      (`Report.failures == 0`); otherwise it is `None`. A seed-source error is not a health
+      failure. To regain grade 0, start a new `Generator`.
     - Mixing with a CSPRNG (grade 1) is left to the caller (`vernam-otp`). The `Grade` enum
       matches the `VPAD1` codes.
 12. **Frame format:**
@@ -158,7 +202,7 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       noise.
 13. **Block size:**
     - The default is 4096 symbols (`n = 32768` bits), chosen for extractor speed. ε is 2⁻⁶⁴ by
-      default, with `eps_log2 = 128` as the option.
+      default, with `eps_log2 = 128` as the option; no other value is accepted.
     - The report gives the union bound over blocks.
 14. **Seed:**
     - `n + m − 1` bits from the `SeedSource`, fresh per block, never from pad output.
@@ -173,8 +217,16 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
 - **No hardware carry-less multiply.** Safe Rust cannot call `vmull_p64` / `pclmulqdq`, because
   target-feature intrinsics need an `unsafe` call at the boundary. The extractor is software
   only.
-- **The fitted-slope path gives a rare false alarm.** On dim synthetic frames with a 5× vignette
-  (60–300 DN), it dropped about 0.7 % of blocks. This is safe, because it only drops blocks.
+- **False alarms now cost grade 0.** On synthetic frames (512 × 256, 100 pairs each at uniform
+  1000 DN, vignette 0.8 at 1000 and 300 DN, 150 DN and 2500 DN), no block failed out of about
+  3,900. I did not measure the rate on real frames. A real rate of even 0.1 % per block would
+  lose grade 0 in most long sessions.
+- **The clean-plane check can fail on flicker.** At 1 % and 1.5 % frame-to-frame flicker, the
+  synthetic red plane's correlation reached 0.032-0.033 (limit 0.03) and calibration refused.
+  It fails closed. The photon-transfer fit itself is now flicker-free.
+- **No independent assessed bound** unless the caller passes `assessed_bound` (spec note 3).
+- **Throughput cost of the fixes:** one primer pair at the start and after each failure, and
+  the signal lower bound (about 4 % of `k` at 1000 DN, more at low signal).
 - **The live path does not re-check spatial correlation per plane.** Only the calibration checks
   it.
 - **No claim of quantum-proofness against a quantum-memory adversary** (research 03 §4.1, still
