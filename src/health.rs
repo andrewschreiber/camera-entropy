@@ -3,6 +3,14 @@
 //! - SP 800-90B §4.4.1 repetition count test: cutoff `C = 1 + ceil(20 / H)` (alpha = 2^-20).
 //! - SP 800-90B §4.4.2 adaptive proportion test: window `W = 512`, cutoff = smallest `c` with
 //!   `P[Binom(W, 2^-H) >= c] <= 2^-20`. Matches Table 2 of the standard.
+//! - An alarm of either test drops its block. Over a session the alarms are counted against
+//!   the cutoffs' own false-alarm rate ([`AlarmTally`]): a long run from an ideal source has
+//!   alarms, so one alarm is not evidence against the source; a count far above the expected
+//!   one is.
+//!
+//! The per-sample `alpha` stays at `2^-20` (800-90B allows `2^-20` to `2^-40`). A smaller alpha
+//! would lengthen the cutoff (at `H` = 4.19: `C` = 6 -> 11), so each block's own test would
+//! catch only grosser failures; the session count makes the false alarms harmless instead.
 //! - Photon-transfer slope, Fano factor, digital-gain comb and frame-duplicate checks are run by
 //!   the generator; their failure events are defined here.
 
@@ -42,6 +50,106 @@ pub fn apt_cutoff(h: f64, w: usize) -> usize {
         }
     }
     w
+}
+
+/// `ln P[Binom(n, p) >= k]`, summed in log space from the top.
+fn ln_binom_upper_tail(n: usize, p: f64, k: usize) -> f64 {
+    if k == 0 {
+        return 0.0;
+    }
+    if k > n || p <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p >= 1.0 {
+        return 0.0;
+    }
+    let ln_n1 = crate::model::ln_gamma(n as f64 + 1.0);
+    let mut tail = f64::NEG_INFINITY;
+    for j in (k..=n).rev() {
+        let l = ln_n1
+            - crate::model::ln_gamma(j as f64 + 1.0)
+            - crate::model::ln_gamma((n - j) as f64 + 1.0)
+            + j as f64 * p.ln()
+            + (n - j) as f64 * (1.0 - p).ln();
+        let m = tail.max(l);
+        tail = m + ((tail - m).exp() + (l - m).exp()).ln();
+    }
+    tail
+}
+
+/// Upper bound on the chance that one sample of an IID source with min-entropy at least `h`
+/// starts a run of `c` equal symbols: `P[s_{i+1} = .. = s_{i+c-1} = s_i] = sum_x p(x)^c <=
+/// p_max^(c-1) <= 2^(-h (c-1))`. With `c = rct_cutoff(h)` this is at most `2^-ALPHA_LOG2`.
+pub fn rct_false_alarm(h: f64, c: usize) -> f64 {
+    2f64.powf(-h * c.saturating_sub(1) as f64)
+}
+
+/// Upper bound on the chance that one APT window of an IID source with min-entropy at least
+/// `h` reaches `c`: the count is `1 + Binom(w - 1, p_x)` for the window's first symbol `x`,
+/// and `p_x <= 2^-h`. (The standard's table uses `Binom(w, p) >= c`, which is slightly
+/// smaller: at `h` = 2..4.2 this exact figure is `2^-19.6` to `2^-20.1`, not `2^-20`.)
+pub fn apt_false_alarm(h: f64, w: usize, c: usize) -> f64 {
+    if c == 0 || w == 0 {
+        return 1.0;
+    }
+    ln_binom_upper_tail(w - 1, 2f64.powf(-h), c - 1).exp()
+}
+
+/// `-log2` of the session significance for the 90B alarm count (see [`AlarmTally`]).
+pub const SESSION_ALPHA_LOG2: f64 = 40.0;
+
+/// Session count of SP 800-90B alarms (repetition count and adaptive proportion), tested
+/// against what the per-sample cutoffs allow.
+///
+/// Each 90B cutoff has a false-alarm rate of about `2^-20` per sample (RCT) or per window
+/// (APT) on an ideal source, so a long session has alarms even when nothing is wrong: about
+/// `N / 2^20` of them for `N` tested samples (`~128` for 134 M samples). An alarm still drops
+/// its block (and the pair's blocks); this tally only decides whether the **count** of alarms
+/// is evidence against the claimed min-entropy.
+///
+/// Math. Under the null (IID symbols, each class at min-entropy at least its credited `h`),
+/// block `j` has a 90B alarm with probability at most `p_j = sum over its classes of
+/// n_c rct_false_alarm(h_c) + floor(n_c / W) apt_false_alarm(h_c)` (union bound). Blocks use
+/// disjoint samples, so their alarm indicators are independent Bernoullis with mean at most
+/// `lambda = sum p_j`. The Chernoff bound for such a sum gives, for `k > lambda`,
+/// `P[X >= k] <= e^-lambda (e lambda / k)^k`. The count is inconsistent with the cutoffs, and
+/// grade 0 is refused, when this bound is below `2^-SESSION_ALPHA_LOG2`. An ideal source is
+/// refused grade 0 by this test with probability at most `2^-40` per look. Thresholds:
+/// `lambda` = 0.01 -> 6 alarms refuse, 1 -> 16, 10 -> 42, 128 -> 222.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AlarmTally {
+    /// Blocks whose 90B tests ran.
+    pub blocks: u64,
+    /// Blocks with at least one 90B alarm.
+    pub alarms: u64,
+    /// `lambda`: upper bound on the expected `alarms` from an ideal source.
+    pub expected: f64,
+}
+
+impl AlarmTally {
+    /// Record one tested block: its null alarm probability bound and whether it alarmed.
+    pub fn record(&mut self, p_block: f64, alarmed: bool) {
+        self.blocks += 1;
+        self.expected += p_block.clamp(0.0, 1.0);
+        self.alarms += alarmed as u64;
+    }
+
+    /// `log2` of the Chernoff bound on `P[X >= alarms]` (0 when `alarms <= expected`).
+    pub fn tail_log2(&self) -> f64 {
+        let (lam, k) = (self.expected, self.alarms as f64);
+        if k <= lam {
+            0.0
+        } else if lam <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            (-lam + k * (1.0 + lam.ln() - k.ln())) / std::f64::consts::LN_2
+        }
+    }
+
+    /// The alarm count is consistent with an ideal source at significance `2^-40`.
+    pub fn consistent(&self) -> bool {
+        self.tail_log2() >= -SESSION_ALPHA_LOG2
+    }
 }
 
 /// Longest run of identical consecutive symbols, if it reaches `cutoff`.
@@ -244,5 +352,86 @@ mod tests {
             }
         }
         assert!(adaptive_proportion(&s, APT_WINDOW, apt_cutoff(h, APT_WINDOW)).is_some());
+    }
+
+    /// Run blocks of IID symbols from `draw` through both 90B tests at the claimed `h`, as the
+    /// generator does, and tally them.
+    fn tally_blocks(h: f64, blocks: usize, mut draw: impl FnMut() -> u8) -> AlarmTally {
+        const N: usize = 4096;
+        let (rc, ac) = (rct_cutoff(h), apt_cutoff(h, APT_WINDOW));
+        let p_block = N as f64 * rct_false_alarm(h, rc)
+            + (N / APT_WINDOW) as f64 * apt_false_alarm(h, APT_WINDOW, ac);
+        let mut t = AlarmTally::default();
+        let mut s = vec![0u8; N];
+        for _ in 0..blocks {
+            s.iter_mut().for_each(|v| *v = draw());
+            let alarmed = repetition_count(&s, rc).is_some()
+                || adaptive_proportion(&s, APT_WINDOW, ac).is_some();
+            t.record(p_block, alarmed);
+        }
+        t
+    }
+
+    /// Regression (first moto g run, 2026-12-07): a long run of an ideal source has 90B false
+    /// alarms by design, and "any alarm costs grade 0" made grade 0 unreachable. 50 M uniform
+    /// 2-bit symbols at the exact `h` = 2 (RCT cutoff 11, `2^-20` per sample) expect about 50
+    /// alarms; the count must still be consistent.
+    #[test]
+    fn ideal_long_run_keeps_grade_zero_despite_false_alarms() {
+        let mut rng = crate::synth::Rng::new(0x90B);
+        let (mut word, mut left) = (0u64, 0u32);
+        let t = tally_blocks(2.0, 12_288, || {
+            if left == 0 {
+                (word, left) = (rng.next_u64(), 32);
+            }
+            let v = (word & 3) as u8;
+            (word, left) = (word >> 2, left - 1);
+            v
+        });
+        assert!(t.expected > 45.0 && t.expected < 60.0, "{t:?}");
+        assert!(t.alarms >= 20, "an ideal source should alarm here: {t:?}");
+        assert!(t.consistent(), "{t:?} tail 2^{}", t.tail_log2());
+    }
+
+    /// A source below its claim (`p_max` = 0.35, so `h` = 1.51, credited at 2) alarms far more
+    /// often than the cutoffs allow, and the session loses grade 0. A stuck source alarms on
+    /// every block.
+    #[test]
+    fn biased_or_stuck_source_fails_the_session_count() {
+        let mut rng = crate::synth::Rng::new(7);
+        let t = tally_blocks(2.0, 400, || {
+            let u = rng.uniform();
+            if u < 0.35 {
+                0
+            } else {
+                1 + ((u - 0.35) / 0.65 * 3.0) as u8
+            }
+        });
+        assert!(!t.consistent(), "{t:?}");
+        let t = tally_blocks(4.19, 8, || 9);
+        assert_eq!(t.alarms, 8);
+        assert!(!t.consistent(), "{t:?}");
+    }
+
+    #[test]
+    fn false_alarm_rates() {
+        // RCT at the moto g bound: C = 6, 2^-20.95 per sample.
+        let h = 4.19;
+        assert_eq!(rct_cutoff(h), 6);
+        assert!((rct_false_alarm(h, 6).log2() + 20.95).abs() < 1e-9);
+        // APT: the exact per-window rate is within a factor 2 of 2^-20.
+        for &h in &[0.5, 1.0, 2.0, 4.0, 4.19, 8.0] {
+            let r = apt_false_alarm(h, APT_WINDOW, apt_cutoff(h, APT_WINDOW)).log2();
+            assert!((-21.5..-19.0).contains(&r), "h {h}: 2^{r}");
+        }
+        // Chernoff thresholds quoted in the AlarmTally docs.
+        for &(lam, refuse) in &[(0.01, 6u64), (1.0, 16), (10.0, 42), (128.0, 222)] {
+            let at = |k: u64| AlarmTally {
+                blocks: 1,
+                alarms: k,
+                expected: lam,
+            };
+            assert!(at(refuse - 1).consistent() && !at(refuse).consistent(), "{lam}");
+        }
     }
 }

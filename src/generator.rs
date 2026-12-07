@@ -43,7 +43,8 @@ pub struct SeedError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Grade {
-    /// Physical TRNG with an assessed bound; no health test failed in the session.
+    /// Physical TRNG with an assessed bound; no health test failed in the session, apart from
+    /// SP 800-90B alarms at a count consistent with their design false-alarm rate.
     Trng = 0,
     /// TRNG output XORed with CSPRNG output.
     TrngXorCsprng = 1,
@@ -180,8 +181,13 @@ pub struct Report {
     pub pairs: u64,
     pub blocks_passed: u64,
     pub blocks_dropped: u64,
-    /// Health-test failures (frame and block level) in this session.
+    /// Health-test failures (frame and block level) in this session, 90B alarms included.
     pub failures: u64,
+    /// Blocks with an SP 800-90B (repetition count or adaptive proportion) alarm.
+    pub alarms_90b: u64,
+    /// Upper bound on the `alarms_90b` an ideal source would raise over the blocks tested
+    /// (see [`health::AlarmTally`]).
+    pub alarms_90b_expected: f64,
     pub last: Option<BlockClaim>,
     pub min_k: f64,
     pub min_m: usize,
@@ -192,8 +198,10 @@ pub struct Report {
     pub union_eps_log2: f64,
     pub bytes_out: u64,
     pub bytes_available: usize,
-    /// `Some(Grade::Trng)` once bytes exist and no health test has failed in this session
-    /// (spec §4: grade 0 only if every block passed). Otherwise `None`: the output is not
+    /// `Some(Grade::Trng)` once bytes exist, no health test other than the SP 800-90B pair has
+    /// failed in this session, the session never halted, and the count of 90B alarms is
+    /// consistent with the cutoffs' false-alarm rate (spec §4). Every output block passed every
+    /// test either way: a failing block is never output. Otherwise `None`: the output is not
     /// grade 0, and the caller mixes it with a CSPRNG (grade 1) or discards it.
     pub grade: Option<Grade>,
     pub halted: bool,
@@ -244,6 +252,28 @@ const SKIP: u8 = u8::MAX;
 /// Classes of per-symbol `h` (in units of 1/`H_CLASSES_PER_BIT` bit) for the RCT and APT.
 const H_CLASSES_PER_BIT: f64 = 2.0;
 
+/// Standard normal quantile for the per-bin variance check, on the Wilson-Hilferty scale
+/// (one side about `1.3e-12`).
+const BIN_FANO_Z: f64 = 7.0;
+
+/// Standard errors of the fitted photon-transfer slope allowed beyond the tolerance.
+const PTC_SLOPE_Z: f64 = 6.0;
+
+/// Range of `observed / true` variance that a Gaussian sample variance with `k` degrees of
+/// freedom stays inside except with probability about `2 Phi(-z)`: Wilson-Hilferty,
+/// `(chi2_k / k)^(1/3) ~ N(1 - 2/(9k), 2/(9k))`.
+///
+/// The per-bin Fano check used to standardize by the *measured* variance (`6 sd` with
+/// `sd = var sqrt(2/(n-1))`). That shrinks the allowed band when the estimate is low, so on
+/// the low side it failed at `observed / predicted < 1 / (1 + 6 sqrt(2/(n-1)))` = 0.570 for
+/// `n` = 128: a 4.0-sd event (about `2.6e-5` per bin test, several per long run). The
+/// moto g run's `BIN_FANO` factors 0.53-0.57 sit on that edge.
+fn variance_ratio_bounds(k: f64, z: f64) -> (f64, f64) {
+    let v = 2.0 / (9.0 * k.max(1.0));
+    let (m, s) = (1.0 - v, z * v.sqrt());
+    ((m - s).max(0.0).powi(3), (m + s).powi(3))
+}
+
 pub struct Generator<S: SeedSource> {
     cal: Calibration,
     cfg: Config,
@@ -280,6 +310,10 @@ pub struct Generator<S: SeedSource> {
     pairs: u64,
     blocks_dropped: u64,
     failures: u64,
+    /// Failures that cost grade 0 by themselves: every failure except a 90B-only block, and
+    /// every halt.
+    hard_failures: u64,
+    tally: health::AlarmTally,
 }
 
 enum BlockOutcome {
@@ -401,6 +435,8 @@ impl<S: SeedSource> Generator<S> {
             pairs: 0,
             blocks_dropped: 0,
             failures: 0,
+            hard_failures: 0,
+            tally: health::AlarmTally::default(),
             cal,
             cfg,
             seed,
@@ -457,8 +493,8 @@ impl<S: SeedSource> Generator<S> {
         std::mem::take(&mut self.events)
     }
 
-    /// Clear a halt (after the user fixed the capture or re-calibrated). The session keeps its
-    /// failure count, so its output stays below grade 0.
+    /// Clear a halt (after the user fixed the capture or re-calibrated). A halt costs grade 0
+    /// for the rest of the session.
     pub fn reset_halt(&mut self) {
         self.halted = false;
         self.consecutive_failures = 0;
@@ -473,6 +509,8 @@ impl<S: SeedSource> Generator<S> {
             blocks_passed: t.blocks_passed,
             blocks_dropped: self.blocks_dropped,
             failures: self.failures,
+            alarms_90b: self.tally.alarms,
+            alarms_90b_expected: self.tally.expected,
             last: t.last,
             min_k: fin(t.min_k),
             min_m: if t.min_m == usize::MAX { 0 } else { t.min_m },
@@ -486,7 +524,8 @@ impl<S: SeedSource> Generator<S> {
             },
             bytes_out: t.total_m / 8,
             bytes_available: self.out.len(),
-            grade: (t.total_m > 0 && self.failures == 0).then_some(Grade::Trng),
+            grade: (t.total_m > 0 && self.hard_failures == 0 && self.tally.consistent())
+                .then_some(Grade::Trng),
             halted: self.halted,
         }
     }
@@ -522,11 +561,14 @@ impl<S: SeedSource> Generator<S> {
         h.iter().fold(0u64, |a, &x| a.rotate_left(17) ^ x)
     }
 
-    fn note_failure(&mut self) {
+    /// Count a failure. `hard`: it costs grade 0 by itself (anything but a 90B-only block).
+    fn note_failure(&mut self, hard: bool) {
         self.failures += 1;
+        self.hard_failures += hard as u64;
         self.consecutive_failures += 1;
         if self.consecutive_failures >= self.cfg.max_consecutive_failures && !self.halted {
             self.halted = true;
+            self.hard_failures += 1;
             self.events.push(HealthEvent::Halted {
                 consecutive_failures: self.consecutive_failures,
             });
@@ -548,7 +590,7 @@ impl<S: SeedSource> Generator<S> {
         self.est_ok = false;
         self.drop_partial_block();
         self.events.push(ev);
-        self.note_failure();
+        self.note_failure(true);
     }
 
     /// Undo every block completed in the current pair and drop the partial block.
@@ -752,16 +794,17 @@ impl<S: SeedSource> Generator<S> {
                     factor: fano,
                 });
             }
-            // ... and per bin where the bin is large enough to say (6 sd of the variance
-            // estimate, or the tolerance, whichever is wider).
+            // ... and per bin where the bin is large enough to say: outside the tolerance, and
+            // outside where the bin's variance estimate can fall by chance.
             for p in pts
                 .iter()
                 .filter(|p| p.2 >= self.cfg.bin_fano_min_count as f64)
             {
                 let shot = g * p.0;
                 let f = (p.1 - o) / shot;
-                let sd = p.1 * (2.0 / (p.2 - 1.0)).sqrt() / shot;
-                if (f - 1.0).abs() > self.cfg.fano_tolerance.max(6.0 * sd) {
+                let (lo, hi) = variance_ratio_bounds(p.2 - 1.0, BIN_FANO_Z);
+                let ratio = p.1 / (o + shot);
+                if (f - 1.0).abs() > self.cfg.fano_tolerance && !(lo..=hi).contains(&ratio) {
                     fails.push(HealthEvent::BinFano {
                         block: id,
                         signal_dn: p.0,
@@ -772,21 +815,28 @@ impl<S: SeedSource> Generator<S> {
             // Photon-transfer slope: fitted when the block spans enough signal, else anchored.
             let smin = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
             let smax = pts.iter().map(|p| p.0).fold(0.0, f64::max);
+            // Weights are the inverse sampling variances of the bin variances,
+            // `(n - 1) / (2 var^2)`, so the fit's slope standard error is `1 / sqrt(sxx)`.
             let fit = (pts.len() >= 3 && smax >= self.cfg.ptc_fit_min_span * smin)
                 .then(|| {
                     let w: Vec<_> = pts
                         .iter()
-                        .map(|p| (p.0, p.1, p.2 / (p.1 * p.1).max(1e-9)))
+                        .map(|p| (p.0, p.1, (p.2 - 1.0) / (2.0 * p.1 * p.1).max(1e-9)))
                         .collect();
                     model::wls(&w)
                 })
                 .flatten();
-            let (slope, method) = match fit {
-                Some((slope, _)) => (slope, PtcMethod::Fit),
-                None => (g * fano, PtcMethod::Anchored),
+            // A fitted slope over a few bins scatters by several percent (6.6 % sd on the
+            // synthetic sensor), so the fixed tolerance alone was a 3.4-sd test there; widen
+            // it to `PTC_SLOPE_Z` standard errors. The anchored slope is `g` times the pooled
+            // Fano factor, whose scatter is far inside the tolerance.
+            let (slope, se, method) = match fit {
+                Some((slope, _, se)) => (slope, se, PtcMethod::Fit),
+                None => (g * fano, 0.0, PtcMethod::Anchored),
             };
             g_measured = slope;
-            if (slope / g - 1.0).abs() > self.cfg.ptc_tolerance {
+            let tol = self.cfg.ptc_tolerance.max(PTC_SLOPE_Z * se / g);
+            if (slope / g - 1.0).abs() > tol {
                 fails.push(HealthEvent::PtcSlope {
                     block: id,
                     measured: slope,
@@ -858,9 +908,16 @@ impl<S: SeedSource> Generator<S> {
         for (&s, &b) in self.block.symbols.iter().zip(&self.block.sym_bin) {
             seqs[class_of(h_of[b as usize]).min(nclass - 1)].push(s);
         }
+        let n_other = fails.len();
+        // Upper bound on this block's 90B false-alarm chance (health::AlarmTally).
+        let mut p_alarm = 0.0;
         for (seq, &h) in seqs.iter_mut().zip(&class_h) {
             if h.is_finite() && h > 0.0 {
                 let c = health::rct_cutoff(h);
+                let ca = health::apt_cutoff(h, health::APT_WINDOW);
+                p_alarm += seq.len() as f64 * health::rct_false_alarm(h, c)
+                    + (seq.len() / health::APT_WINDOW) as f64
+                        * health::apt_false_alarm(h, health::APT_WINDOW, ca);
                 if let Some(run) = health::repetition_count(seq, c) {
                     fails.push(HealthEvent::RepetitionCount {
                         block: id,
@@ -868,17 +925,18 @@ impl<S: SeedSource> Generator<S> {
                         cutoff: c,
                     });
                 }
-                let c = health::apt_cutoff(h, health::APT_WINDOW);
-                if let Some(count) = health::adaptive_proportion(seq, health::APT_WINDOW, c) {
+                if let Some(count) = health::adaptive_proportion(seq, health::APT_WINDOW, ca) {
                     fails.push(HealthEvent::AdaptiveProportion {
                         block: id,
                         count,
-                        cutoff: c,
+                        cutoff: ca,
                     });
                 }
             }
             seq.zeroize();
         }
+        let n_90b = fails.len() - n_other;
+        self.tally.record(p_alarm, n_90b > 0);
 
         let k = self.cfg.safety * k_raw - self.leak_bits;
         let m = toeplitz::output_len(k, self.cfg.eps_log2);
@@ -891,10 +949,13 @@ impl<S: SeedSource> Generator<S> {
             });
         }
         if !fails.is_empty() {
+            // A block whose only failures are 90B alarms is dropped, but costs grade 0 only
+            // through the session count; any other failure costs it outright.
+            let hard = fails.len() > n_90b;
             self.blocks_dropped += 1;
             self.events.extend(fails);
             self.block.reset();
-            self.note_failure();
+            self.note_failure(hard);
             return Ok(BlockOutcome::Failed);
         }
         let r = self.extract_block(id, k, m);
@@ -1216,6 +1277,64 @@ mod tests {
             e,
             HealthEvent::SettingsMismatch { field: "iso", .. }
         )));
+    }
+
+    /// Regression (first moto g run, 2026-12-07): one SP 800-90B alarm (a repetition run at
+    /// the cutoff, which an ideal source raises about once per 2^20 samples) cost grade 0 for
+    /// the whole session. Now it drops its pair's blocks and is counted; grade 0 goes only when
+    /// the count is far above the cutoffs' false-alarm rate.
+    #[test]
+    fn a_90b_alarm_drops_its_block_and_only_the_count_costs_grade_zero() {
+        let (sensor, cal) = fixture();
+        let mut gen = Generator::new(cal, Config::default(), TestSeed(Rng::new(4))).unwrap();
+        let mut rng = Rng::new(21);
+        let (w, h) = (sensor.width as usize, sensor.height as usize);
+        let red = sensor.cfa.phase_of(crate::frame::Plane::R);
+        let y = h / 2 + (red / 2 + h / 2) % 2;
+        let x0 = w / 2 + (red % 2 + w / 2) % 2;
+        // A pair whose second frame repeats the first on 24 consecutive red pixels: a run of
+        // equal symbols, nothing else out of line.
+        let mut alarm_pair = |gen: &mut Generator<TestSeed>| {
+            let a = sensor.frame(1000.0, &mut rng);
+            let mut b = sensor.frame(1000.0, &mut rng);
+            for k in 0..24 {
+                let i = y * w + x0 + 2 * k;
+                b.samples[i] = a.samples[i];
+            }
+            gen.feed(a).unwrap();
+            gen.feed(b).unwrap();
+        };
+        let clean = |gen: &mut Generator<TestSeed>, rng: &mut Rng| {
+            for _ in 0..4 {
+                gen.feed(sensor.frame(1000.0, rng)).unwrap();
+            }
+        };
+        let mut rng2 = Rng::new(22);
+        clean(&mut gen, &mut rng2);
+        alarm_pair(&mut gen);
+        // The run's block may complete in the next pair.
+        clean(&mut gen, &mut rng2);
+        let ev = gen.drain_events();
+        assert!(
+            !ev.is_empty()
+                && ev
+                    .iter()
+                    .all(|e| matches!(e, HealthEvent::RepetitionCount { .. })),
+            "{ev:?}"
+        );
+        let r = gen.report();
+        assert!(r.blocks_dropped > 0 && r.alarms_90b == 1 && r.failures == 1, "{r:?}");
+        assert!(r.alarms_90b_expected > 0.0 && r.alarms_90b_expected < 0.01, "{r:?}");
+        assert_eq!(r.grade, Some(Grade::Trng), "{r:?}");
+
+        // The same fault, repeated: far more alarms than the cutoffs allow.
+        for _ in 0..8 {
+            alarm_pair(&mut gen);
+            clean(&mut gen, &mut rng2);
+        }
+        let r = gen.report();
+        assert!(r.alarms_90b >= 6 && !r.halted, "{r:?}");
+        assert_eq!(r.grade, None, "{r:?}");
     }
 
     /// Regression (review): a seed-source error left the block full, so no block ever

@@ -313,7 +313,8 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
         .iter()
         .map(|p| (p.0, p.1, p.2 / (p.1 * p.1).max(1e-9)))
         .collect();
-    let (ptc_slope, ptc_intercept) = model::wls(&wpts).ok_or(CalError::PtcFit("degenerate fit"))?;
+    let (ptc_slope, ptc_intercept, _) =
+        model::wls(&wpts).ok_or(CalError::PtcFit("degenerate fit"))?;
     if ptc_slope <= 0.0 {
         return Err(CalError::PtcFit("variance does not grow with signal"));
     }

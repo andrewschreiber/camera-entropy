@@ -103,8 +103,10 @@ pub(crate) fn bin_lo(b: usize) -> f64 {
     }
 }
 
-/// Weighted least squares `y = intercept + slope * x` over `(x, y, weight)`.
-pub(crate) fn wls(points: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
+/// Weighted least squares `y = intercept + slope * x` over `(x, y, weight)`. Returns
+/// `(slope, intercept, slope standard error)`; the standard error holds when the weights are
+/// the inverse variances of the `y`.
+pub(crate) fn wls(points: &[(f64, f64, f64)]) -> Option<(f64, f64, f64)> {
     let w: f64 = points.iter().map(|p| p.2).sum();
     if points.len() < 2 || w <= 0.0 {
         return None;
@@ -117,7 +119,7 @@ pub(crate) fn wls(points: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
         return None;
     }
     let slope = sxy / sxx;
-    Some((slope, my - slope * mx))
+    Some((slope, my - slope * mx, sxx.sqrt().recip()))
 }
 
 /// Lanczos ln Γ(x), x > 0.
