@@ -102,8 +102,10 @@ pub const SESSION_ALPHA_LOG2: f64 = 40.0;
 /// against what the per-sample cutoffs allow.
 ///
 /// Each 90B cutoff has a false-alarm rate of about `2^-20` per sample (RCT) or per window
-/// (APT) on an ideal source, so a long session has alarms even when nothing is wrong: about
-/// `N / 2^20` of them for `N` tested samples (`~128` for 134 M samples). An alarm still drops
+/// (APT) on an ideal source, so a long session has alarms even when nothing is wrong: at most
+/// about `N / 2^20` of them for `N` tested samples (`lambda` <= ~128 for 134 M samples). This is
+/// an upper bound, tight only for a uniform source: the moto g sessions of 2026-12-07 had at
+/// most 9 and 14 failures of any kind against a bound of 128 and 161. An alarm still drops
 /// its block (and the pair's blocks); this tally only decides whether the **count** of alarms
 /// is evidence against the claimed min-entropy.
 ///
@@ -113,9 +115,21 @@ pub const SESSION_ALPHA_LOG2: f64 = 40.0;
 /// disjoint samples, so their alarm indicators are independent Bernoullis with mean at most
 /// `lambda = sum p_j`. The Chernoff bound for such a sum gives, for `k > lambda`,
 /// `P[X >= k] <= e^-lambda (e lambda / k)^k`. The count is inconsistent with the cutoffs, and
-/// grade 0 is refused, when this bound is below `2^-SESSION_ALPHA_LOG2`. An ideal source is
-/// refused grade 0 by this test with probability at most `2^-40` per look. Thresholds:
+/// grade 0 is refused, when this bound is below `2^-SESSION_ALPHA_LOG2`. Thresholds:
 /// `lambda` = 0.01 -> 6 alarms refuse, 1 -> 16, 10 -> 42, 128 -> 222.
+///
+/// The refusal is sticky (`refused`): a later run of clean blocks raises `lambda` and would
+/// otherwise dilute an earlier burst of alarms until grade 0 came back. The bound can only
+/// cross `2^-40` at an alarm (a higher `lambda` with the same count only raises it), so the
+/// test is checked there, and an ideal source is ever refused with probability at most
+/// `alarms * 2^-40`.
+///
+/// Power. `lambda` assumes the cutoffs' worst case (a uniform source at the credited `h`). A
+/// real sensor's symbols are closer to a discretized Gaussian, whose null alarm rate is
+/// several times lower, so a moderate rise in the alarm rate (for example 10x the true null
+/// rate) can stay under the threshold. This count exists to stop the false alarms from
+/// blocking grade 0, not to detect a slow loss: the per-block tests still drop every block
+/// that alarms, and the photon-transfer, Fano and comb checks test the noise model directly.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AlarmTally {
     /// Blocks whose 90B tests ran.
@@ -124,6 +138,8 @@ pub struct AlarmTally {
     pub alarms: u64,
     /// `lambda`: upper bound on the expected `alarms` from an ideal source.
     pub expected: f64,
+    /// The count was inconsistent at some alarm in this session; grade 0 stays refused.
+    pub refused: bool,
 }
 
 impl AlarmTally {
@@ -132,6 +148,9 @@ impl AlarmTally {
         self.blocks += 1;
         self.expected += p_block.clamp(0.0, 1.0);
         self.alarms += alarmed as u64;
+        if alarmed && self.tail_log2() < -SESSION_ALPHA_LOG2 {
+            self.refused = true;
+        }
     }
 
     /// `log2` of the Chernoff bound on `P[X >= alarms]` (0 when `alarms <= expected`).
@@ -146,9 +165,10 @@ impl AlarmTally {
         }
     }
 
-    /// The alarm count is consistent with an ideal source at significance `2^-40`.
+    /// The alarm count is consistent with an ideal source at significance `2^-40`, and was at
+    /// every earlier alarm of the session.
     pub fn consistent(&self) -> bool {
-        self.tail_log2() >= -SESSION_ALPHA_LOG2
+        !self.refused && self.tail_log2() >= -SESSION_ALPHA_LOG2
     }
 }
 
@@ -413,6 +433,23 @@ mod tests {
         assert!(!t.consistent(), "{t:?}");
     }
 
+    /// Regression (review, 2026-12-07): a refusal must not expire. A burst of alarms early in a
+    /// session, then a long clean run whose `lambda` would dilute it: grade 0 stays refused.
+    #[test]
+    fn a_refusal_is_not_diluted_by_later_clean_blocks() {
+        let p = 0.002; // about one moto g block at h = 4.19
+        let mut t = AlarmTally::default();
+        for i in 0..2000 {
+            t.record(p, i % 50 == 0 && i < 1500); // 30 alarms, lambda 4
+        }
+        assert!(!t.consistent(), "{t:?}");
+        for _ in 0..30_680 {
+            t.record(p, false); // lambda 66: the count alone is consistent again
+        }
+        assert!(t.tail_log2() >= -SESSION_ALPHA_LOG2, "{t:?}");
+        assert!(t.refused && !t.consistent(), "{t:?}");
+    }
+
     #[test]
     fn false_alarm_rates() {
         // RCT at the moto g bound: C = 6, 2^-20.95 per sample.
@@ -430,6 +467,7 @@ mod tests {
                 blocks: 1,
                 alarms: k,
                 expected: lam,
+                refused: false,
             };
             assert!(at(refuse - 1).consistent() && !at(refuse).consistent(), "{lam}");
         }

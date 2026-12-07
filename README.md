@@ -198,11 +198,14 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
     - "Grade 0 only if every block passed" is read per session, with one exception (changed
       2026-12-07 after the first moto g run). Every output block passed every test. An SP
       800-90B alarm (RCT or APT) drops its block but does not cost grade 0 by itself: the
-      cutoffs alarm about once per 2^20 samples on an ideal source, so a 134 M-sample session
-      expects about 128 alarms and grade 0 was unreachable. Instead `health::AlarmTally` counts
+      cutoffs alarm up to about once per 2^20 samples on an ideal source, so a 134 M-sample
+      session could have up to about 128 alarms and grade 0 was unreachable. Instead `health::AlarmTally` counts
       blocks with a 90B alarm against `lambda`, an upper bound on the count an ideal source
       gives, and grade 0 goes when the Chernoff bound `e^-lambda (e lambda / k)^k` on that
-      count is below 2^-40 (`lambda` 1 -> 16 alarms, 128 -> 222).
+      count is below 2^-40 (`lambda` 1 -> 16 alarms, 128 -> 222). The refusal is checked at
+      each alarm and is sticky: later clean blocks raise `lambda` but do not bring grade 0
+      back. `lambda` is a worst-case bound (a uniform source), so this count is not a
+      sensitive detector of a slow loss; the per-block drops and the noise-model checks are.
     - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no other health test failed,
       the session never halted, and the 90B count is consistent. Otherwise it is `None`.
       `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give

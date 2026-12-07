@@ -199,8 +199,9 @@ pub struct Report {
     pub bytes_out: u64,
     pub bytes_available: usize,
     /// `Some(Grade::Trng)` once bytes exist, no health test other than the SP 800-90B pair has
-    /// failed in this session, the session never halted, and the count of 90B alarms is
-    /// consistent with the cutoffs' false-alarm rate (spec §4). Every output block passed every
+    /// failed in this session, the session never halted, and the count of 90B alarms was
+    /// consistent with the cutoffs' false-alarm rate at every alarm of the session (spec §4; a
+    /// refusal is sticky). Every output block passed every
     /// test either way: a failing block is never output. Otherwise `None`: the output is not
     /// grade 0, and the caller mixes it with a CSPRNG (grade 1) or discards it.
     pub grade: Option<Grade>,
@@ -1335,6 +1336,11 @@ mod tests {
         let r = gen.report();
         assert!(r.alarms_90b >= 6 && !r.halted, "{r:?}");
         assert_eq!(r.grade, None, "{r:?}");
+        // Clean pairs after the burst do not bring grade 0 back (the refusal is sticky).
+        for _ in 0..4 {
+            clean(&mut gen, &mut rng2);
+        }
+        assert_eq!(gen.report().grade, None);
     }
 
     /// Regression (review): a seed-source error left the block full, so no block ever
