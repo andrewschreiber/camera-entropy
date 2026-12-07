@@ -103,6 +103,12 @@ pub struct CalConfig {
     pub min_signal_span: f64,
     /// External assessed bound (e.g. from an SP 800-90B run); the smaller bound wins.
     pub assessed_bound: Option<f64>,
+    /// The brightest level's mean clean-plane signal must be at least this times the dimmest
+    /// level's. Both capture modes change the light between levels (lit scene: the user;
+    /// face-down: the screen at 15 % to 100 %), so levels that agree mean the light did not
+    /// reach the sensor as intended (2026-12-07: face-down mode run face up under a ceiling
+    /// light calibrated from the room's own contrast).
+    pub min_level_ratio: f64,
 }
 
 impl Default for CalConfig {
@@ -116,6 +122,7 @@ impl Default for CalConfig {
             min_bin_count: 50,
             min_signal_span: 2.0,
             assessed_bound: None,
+            min_level_ratio: 2.0,
         }
     }
 }
@@ -137,11 +144,30 @@ pub enum CalError {
     NoComb,
     PtcFit(&'static str),
     Decode(&'static str),
+    /// The levels' mean signals (DN above black, clean planes) span less than
+    /// `CalConfig::min_level_ratio`.
+    LevelsTooClose {
+        dimmest: f64,
+        brightest: f64,
+        needed: f64,
+    },
 }
 
 impl std::fmt::Display for CalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            CalError::LevelsTooClose {
+                dimmest,
+                brightest,
+                needed,
+            } => write!(
+                f,
+                "the light did not change between calibration levels (mean signal {dimmest:.1} \
+                 to {brightest:.1} DN, needs {needed}x): in face-down mode lay the phone face \
+                 down on white paper; in lit-scene mode change the light between levels"
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -260,6 +286,28 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
         .filter(|&(y, x)| clean[2 * (y % 2) + x % 2])
         .map(|(y, x)| (y * w + x) as u32)
         .collect();
+
+    // 1b. The light must change between levels (CalConfig::min_level_ratio).
+    let means: Vec<f64> = levels
+        .iter()
+        .map(|level| {
+            let sum: f64 = level
+                .iter()
+                .flat_map(|f| idxs.iter().map(move |&i| f.samples[i as usize]))
+                .map(|v| v as f64 - black as f64)
+                .sum();
+            sum / (level.len() * idxs.len()).max(1) as f64
+        })
+        .collect();
+    let dimmest = means.iter().copied().fold(f64::INFINITY, f64::min);
+    let brightest = means.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !(brightest > 0.0 && brightest >= cfg.min_level_ratio * dimmest.max(0.0)) {
+        return Err(CalError::LevelsTooClose {
+            dimmest,
+            brightest,
+            needed: cfg.min_level_ratio,
+        });
+    }
 
     // 2. Gain step from the clean planes' raw values.
     let mut hist = vec![0u32; 65536];
@@ -622,5 +670,22 @@ mod tests {
             cal.h_bound
         );
         assert_eq!(Calibration::from_bytes(&cal.to_bytes()), Ok(cal.clone()));
+    }
+
+    /// Regression (first moto g run, 2026-12-07): face-down mode run face up calibrated from a
+    /// room scene whose light did not follow the screen. Levels with the same light, even over
+    /// a scene with a wide signal span, are refused with a reason.
+    #[test]
+    fn refuses_levels_whose_light_did_not_change() {
+        let mut sensor = crate::synth::Sensor::iphone17_like(192, 128);
+        sensor.vignette = 0.9; // a 10x span inside each frame, as a lit room gives
+        let mut rng = crate::synth::Rng::new(5);
+        let levels: Vec<Vec<RawFrame>> = [1000.0, 1050.0, 1100.0, 1150.0]
+            .iter()
+            .map(|&s| (0..8).map(|_| sensor.frame(s, &mut rng)).collect())
+            .collect();
+        let err = calibrate(&levels, &CalConfig::default()).unwrap_err();
+        assert!(matches!(err, CalError::LevelsTooClose { .. }), "{err:?}");
+        assert!(err.to_string().contains("face down"), "{err}");
     }
 }
