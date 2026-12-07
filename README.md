@@ -160,6 +160,13 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
      (for example 0.8·g plus extra noise reads as Fano ≈ 1). No single-level test can tell them
      apart; the over-credit is about 0.16 bit per symbol, inside the safety factor.
    - Fano is Sanguinetti's `Var(c)/(ζc)` in electrons, i.e. `(var − intercept)/(g·S)`.
+   - A fitted slope fails outside `max(25 %, 6 se)`, `se` from the fit's inverse-variance
+     weights. Over a few bins it scatters about 6.5 % per block (synthetic sensor), so the fixed
+     25 % alone was a 3.4-sd test (changed 2026-12-07).
+   - A per-bin Fano fails when it is outside the 25 % tolerance and the bin's variance ratio
+     (observed / predicted) is outside the Wilson-Hilferty band at z = 7 (0.351 to 2.153 at
+     n = 128). It used to standardize by the measured variance, which failed at a ratio below
+     0.570 for n = 128: a 4.0-sd event, about 2.6e-5 per bin test (changed 2026-12-07).
 6. **RCT/APT `H`:**
    - The symbols are split into half-bit classes of credited `h` (before the safety factor).
      Each class is tested as its own sequence at its lowest `h`, so a few dim symbols do not
@@ -188,10 +195,19 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       block.
     - After any failure, the next pair only primes the signal estimate.
 11. **Grade:**
-    - "Grade 0 only if every block passed" is read per session. `Report.grade` is
-      `Some(Grade::Trng)` only when bytes exist and no health test failed in the session
-      (`Report.failures == 0`); otherwise it is `None`. A seed-source error is not a health
-      failure. To regain grade 0, start a new `Generator`.
+    - "Grade 0 only if every block passed" is read per session, with one exception (changed
+      2026-12-07 after the first moto g run). Every output block passed every test. An SP
+      800-90B alarm (RCT or APT) drops its block but does not cost grade 0 by itself: the
+      cutoffs alarm about once per 2^20 samples on an ideal source, so a 134 M-sample session
+      expects about 128 alarms and grade 0 was unreachable. Instead `health::AlarmTally` counts
+      blocks with a 90B alarm against `lambda`, an upper bound on the count an ideal source
+      gives, and grade 0 goes when the Chernoff bound `e^-lambda (e lambda / k)^k` on that
+      count is below 2^-40 (`lambda` 1 -> 16 alarms, 128 -> 222).
+    - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no other health test failed,
+      the session never halted, and the 90B count is consistent. Otherwise it is `None`.
+      `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give
+      the count and `lambda`. A seed-source error is not a health failure. To regain grade 0,
+      start a new `Generator`.
     - Mixing with a CSPRNG (grade 1) is left to the caller (`vernam-otp`). The `Grade` enum
       matches the `VPAD1` codes.
 12. **Frame format:**
