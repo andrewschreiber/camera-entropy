@@ -14,8 +14,8 @@
 //! [`extract`] cuts the matrix into square Hankel blocks of `min(n, m)` bits and multiplies each
 //! by its slice of `x` with a Karatsuba recursion over carry-less 64-bit words
 //! ([`crate::gf2`]), so a block costs `O(n * m^0.585)` word operations instead of the
-//! `O(n * m)` of the plain matrix product. [`extract_word_parallel`] (shift–XOR over words) and
-//! [`extract_naive`] (bit by bit) are kept as references.
+//! `O(n * m)` of the plain matrix product. The tests check it against two references:
+//! word-parallel shift–XOR and a bit-by-bit product.
 
 use crate::gf2;
 
@@ -107,49 +107,49 @@ pub fn extract(seed: &[u64], x: &[u64], n: usize, m: usize) -> Vec<u64> {
     y
 }
 
-/// Toeplitz extraction by word-parallel shift–XOR: `y ^= (s >> j)` for every set bit `j` of `x`
-/// (branch-free mask). `O(n * m / 64)`; a reference and benchmark baseline.
-pub fn extract_word_parallel(seed: &[u64], x: &[u64], n: usize, m: usize) -> Vec<u64> {
-    check(seed, x, n, m);
-    let mw = words(m);
-    let mut s = seed[..words(seed_bits(n, m))].to_vec();
-    s.extend_from_slice(&[0, 0]);
-    let mut y = vec![0u64; mw];
-    for j in 0..n {
-        let mask = 0u64.wrapping_sub((x[j / 64] >> (j % 64)) & 1);
-        let (q, r) = (j / 64, j % 64);
-        if r == 0 {
-            for (w, yw) in y.iter_mut().enumerate() {
-                *yw ^= s[q + w] & mask;
-            }
-        } else {
-            for (w, yw) in y.iter_mut().enumerate() {
-                *yw ^= ((s[q + w] >> r) | (s[q + w + 1] << (64 - r))) & mask;
-            }
-        }
-    }
-    mask_tail(&mut y, m);
-    y
-}
-
-/// Bit-by-bit reference (tests only in practice).
-pub fn extract_naive(seed: &[u64], x: &[u64], n: usize, m: usize) -> Vec<u64> {
-    check(seed, x, n, m);
-    let bit = |v: &[u64], i: usize| (v[i / 64] >> (i % 64)) & 1;
-    let mut y = vec![0u64; words(m)];
-    for i in 0..m {
-        let mut b = 0u64;
-        for j in 0..n {
-            b ^= bit(seed, i + j) & bit(x, j);
-        }
-        y[i / 64] |= b << (i % 64);
-    }
-    y
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Toeplitz extraction by word-parallel shift–XOR: `y ^= (s >> j)` for every set bit `j` of `x`
+    /// (branch-free mask). `O(n * m / 64)`; a reference and benchmark baseline.
+    fn extract_word_parallel(seed: &[u64], x: &[u64], n: usize, m: usize) -> Vec<u64> {
+        check(seed, x, n, m);
+        let mw = words(m);
+        let mut s = seed[..words(seed_bits(n, m))].to_vec();
+        s.extend_from_slice(&[0, 0]);
+        let mut y = vec![0u64; mw];
+        for j in 0..n {
+            let mask = 0u64.wrapping_sub((x[j / 64] >> (j % 64)) & 1);
+            let (q, r) = (j / 64, j % 64);
+            if r == 0 {
+                for (w, yw) in y.iter_mut().enumerate() {
+                    *yw ^= s[q + w] & mask;
+                }
+            } else {
+                for (w, yw) in y.iter_mut().enumerate() {
+                    *yw ^= ((s[q + w] >> r) | (s[q + w + 1] << (64 - r))) & mask;
+                }
+            }
+        }
+        mask_tail(&mut y, m);
+        y
+    }
+
+    /// Bit-by-bit reference.
+    fn extract_naive(seed: &[u64], x: &[u64], n: usize, m: usize) -> Vec<u64> {
+        check(seed, x, n, m);
+        let bit = |v: &[u64], i: usize| (v[i / 64] >> (i % 64)) & 1;
+        let mut y = vec![0u64; words(m)];
+        for i in 0..m {
+            let mut b = 0u64;
+            for j in 0..n {
+                b ^= bit(seed, i + j) & bit(x, j);
+            }
+            y[i / 64] |= b << (i % 64);
+        }
+        y
+    }
 
     fn xorshift(s: &mut u64) -> u64 {
         *s ^= *s << 13;
