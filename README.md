@@ -35,8 +35,9 @@ Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4
      values); δ = 2⁻⁶⁴ is the share of seeds the bound may fail for.
    - Any failure discards every block the current pair completed. A failed pair's frames
      never reach the output.
-4. **`Report`** gives the last block's claim (`n, k, m, ε`), the minimum and total `k` and `m`, the
-   blocks passed and dropped, the union bound, the output bytes, the grade, and the halt state.
+4. **`Report`** gives the last block's claim (`n, k, m, ε, δ, seed`), the minimum and total `k`
+   and `m`, the blocks passed and dropped, the union bound with its `delta_log2` and `seed_id`,
+   the output bytes, the grade, and the halt state.
 
 ### Live min-entropy (`model.rs`)
 
