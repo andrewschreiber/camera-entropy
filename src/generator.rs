@@ -151,8 +151,13 @@ pub struct BlockClaim {
     pub k: f64,
     /// Output bits.
     pub m: usize,
-    /// Distance from uniform is at most `2^-eps_log2`.
+    /// Distance from uniform is at most `2^-eps_log2` ...
     pub eps_log2: u32,
+    /// ... for all but a `2^-delta_log2` share of extractor seeds (the seed is fixed and public;
+    /// SPEC-v0 §4).
+    pub delta_log2: u32,
+    /// The fixed extractor seed the claim was made under (`toeplitz::SEED_ID`).
+    pub seed_id: &'static str,
 }
 
 /// Why blocks were dropped. The four counts sum to [`Report::blocks_dropped`].
@@ -210,6 +215,12 @@ pub struct Report {
     pub eps_log2: u32,
     /// `log2` of the union bound over all output blocks (`log2(blocks) - eps_log2`).
     pub union_eps_log2: f64,
+    /// Both `eps_log2` and `union_eps_log2` hold for all but a `2^-delta_log2` share of
+    /// extractor seeds. `delta` covers this session's blocks as one source; across `S` sessions
+    /// the chance that the seed is bad for some session is at most `S 2^-delta_log2`.
+    pub delta_log2: u32,
+    /// The fixed extractor seed (`toeplitz::SEED_ID`).
+    pub seed_id: &'static str,
     pub bytes_out: u64,
     pub bytes_available: usize,
     /// `Some(Grade::Trng)` once bytes exist, no hard health test failed in this session, the
@@ -570,6 +581,8 @@ impl Generator {
             } else {
                 (t.blocks_passed as f64).log2() - self.cfg.eps_log2 as f64
             },
+            delta_log2: toeplitz::SEED_DELTA_LOG2,
+            seed_id: toeplitz::SEED_ID,
             bytes_out: t.total_m / 8,
             bytes_available: self.out.len(),
             grade: (t.total_m > 0
@@ -1024,6 +1037,8 @@ impl Generator {
             k,
             m,
             eps_log2: self.cfg.eps_log2,
+            delta_log2: toeplitz::SEED_DELTA_LOG2,
+            seed_id: toeplitz::SEED_ID,
         };
         t.last = Some(claim);
         t.blocks_passed += 1;
@@ -1307,6 +1322,8 @@ mod tests {
         let last = r.last.unwrap();
         assert_eq!(last.n, 4096 * 8);
         assert_eq!(last.m, toeplitz::output_len(last.k, 64));
+        assert_eq!((last.delta_log2, last.seed_id), (64, "v1"));
+        assert_eq!((r.delta_log2, r.seed_id), (64, "v1"));
         // Shot-noise model at 200..1000 DN gives 3.4..4.4 bits; credited at half, at the signal
         // lower bound, less the 17-bit leak deduction.
         let per_symbol = last.k / 4096.0;

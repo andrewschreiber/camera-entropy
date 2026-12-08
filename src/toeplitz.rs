@@ -53,6 +53,10 @@ pub const SEED_DELTA_LOG2: u32 = 64;
 /// The ASCII string the fixed seed is derived from.
 pub const SEED_LABEL: &[u8] = b"Vernam Toeplitz seed v1";
 
+/// Short name of the fixed seed, the last word of [`SEED_LABEL`]: reported with every claim so a
+/// claim names the seed it was made under.
+pub const SEED_ID: &str = "v1";
+
 /// Largest extractor input, bits (`block_symbols * symbol_bits`): the fixed seed is defined
 /// for any length, and [`crate::Generator`] refuses a larger block. At this input the seed is
 /// `2^21 - 2` bits (`n + m - 1` with `m < n`).
@@ -272,6 +276,7 @@ mod tests {
     /// computed independently with Python `hashlib`.
     #[test]
     fn fixed_seed_vector() {
+        assert!(SEED_LABEL.ends_with(format!(" {SEED_ID}").as_bytes()));
         let seed = fixed_seed(2 * MAX_INPUT_BITS);
         let bytes: Vec<u8> = seed.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(bytes.len(), 262_144);
