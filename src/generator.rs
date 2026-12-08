@@ -116,6 +116,14 @@ pub enum ConfigError {
     Invalid(&'static str),
     /// The calibration leaves no usable pixel at `min_symbol_h`.
     NoUsablePixels,
+    /// The calibration leaves too few unmasked clean-plane pixels for the per-pair comb check:
+    /// a pair may lose `max_clipped_fraction` of them to clipping and still needs
+    /// `health::COMB_MIN_DIFFS` differences, so `needed = ceil(COMB_MIN_DIFFS / (1 -
+    /// max_clipped_fraction))`. Use a larger crop.
+    TooFewPixels {
+        clean: usize,
+        needed: usize,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -290,10 +298,6 @@ const PTC_SLOPE_Z: f64 = 6.0;
 /// failure: the pair is dropped and counted; a repeat trips the count after a few (the bound is
 /// about 1e-9 per band) and a persistent one halts.
 const REUSE_GROSS_CORR: f64 = 0.35;
-/// Pairs in a row that may skip the comb check for too few differences
-/// (`health::StepEstimate::TooFew`); the next one fails it, so a gridded sensor cannot pass
-/// unchecked for long.
-const COMB_MAX_UNTESTED: u32 = 8;
 
 /// Range of `observed / true` variance that a Gaussian sample variance with `k` degrees of
 /// freedom stays inside except with probability about `2 Phi(-z)`: Wilson-Hilferty,
@@ -357,8 +361,6 @@ pub struct Generator {
     reuse_tally: health::AlarmTally,
     /// The current pair's signed `v1 - v0` histogram, for the comb check.
     diffs: health::DiffHistogram,
-    /// Pairs in a row that reached the comb check with too few differences to test it.
-    comb_untested: u32,
 }
 
 enum BlockOutcome {
@@ -388,6 +390,11 @@ impl Generator {
         if !(cfg.signal_z >= 0.0 && cfg.motion_z > 0.0) {
             return Err(ConfigError::Invalid("signal_z and motion_z out of range"));
         }
+        if !(0.0..1.0).contains(&cfg.max_clipped_fraction) {
+            return Err(ConfigError::Invalid(
+                "max_clipped_fraction must be in [0, 1)",
+            ));
+        }
         // The intercept is at least the quantization variance `step^2 / 12` (calibrate raises a
         // lower fit to it): an intercept near 0 would make the noise-model weights blow up.
         if !(cal.gain_step >= 1.0
@@ -407,6 +414,15 @@ impl Generator {
             .map(|(y, x)| (y * w + x) as u32)
             .filter(|&i| !cal.mask.is_masked(i as usize))
             .collect();
+        // Every pair that passes the clipping check must be able to test the comb.
+        let needed =
+            (health::COMB_MIN_DIFFS as f64 / (1.0 - cfg.max_clipped_fraction)).ceil() as usize;
+        if clean_idx.len() < needed {
+            return Err(ConfigError::TooFewPixels {
+                clean: clean_idx.len(),
+                needed,
+            });
+        }
         let bands = row_bands(&clean_idx, w, cfg.reuse_band_pixels.max(1));
         let range = cal.white_level as usize - cal.black_level as usize;
         let mut bin_ok = [false; model::NBINS];
@@ -491,7 +507,6 @@ impl Generator {
             model_tally: health::AlarmTally::default(),
             reuse_tally: health::AlarmTally::default(),
             diffs: health::DiffHistogram::new(),
-            comb_untested: 0,
             cal,
             // m < n always (k <= n), so n + m - 1 <= 2n - 2 bits.
             seed: toeplitz::fixed_seed(2 * n_bits),
@@ -780,28 +795,23 @@ impl Generator {
         // Digital-gain comb of the pair's differences (all usable pixels): a step that moved
         // either way from the calibrated one fails. A coarser step than calibrated means the
         // model over-credits; a finer one (or none) means something now fills the comb, such
-        // as a dither after the digital gain. A pair with too few differences is untestable,
-        // not failed, up to COMB_MAX_UNTESTED in a row.
+        // as a dither after the digital gain. `Generator::new` refuses a configuration whose
+        // pairs could hold too few differences, so `TooFew` is a backstop only (differences
+        // beyond +-4096 DN are not counted): it fails like a stuck pair, hard, so an untested
+        // pair is never credited and costs grade 0.
         let est = health::estimate_step(&self.diffs);
         let step = self.cal.gain_step;
         let pass = match est {
             health::StepEstimate::Step(e) => (e / step - 1.0).abs() <= self.cfg.comb_tolerance,
-            health::StepEstimate::Stuck => false,
-            health::StepEstimate::TooFew => self.comb_untested < COMB_MAX_UNTESTED,
+            health::StepEstimate::Stuck | health::StepEstimate::TooFew => false,
         };
         if !pass {
-            self.comb_untested = 0;
             self.frame_failure(HealthEvent::Comb {
                 frame: fno,
                 measured_step: est.step(),
                 expected_step: step,
             });
             return;
-        }
-        if est == health::StepEstimate::TooFew {
-            self.comb_untested += 1;
-        } else {
-            self.comb_untested = 0;
         }
         if !self.est_ok {
             // No independent signal estimate yet: this pair only primes it.
@@ -1670,12 +1680,11 @@ mod tests {
         }
     }
 
-    /// NIT (review 2026-12-08): a pair with fewer than `health::COMB_MIN_DIFFS` usable
-    /// differences cannot test the comb. It is untestable, not failed, but only
-    /// `COMB_MAX_UNTESTED` pairs in a row: the next fails, so a sensor too small to test cannot
-    /// run for long without the check.
+    /// Re-check 2026-12-08: a frame whose pairs hold fewer than `health::COMB_MIN_DIFFS`
+    /// differences cannot test the comb. Such a configuration is refused at `Generator::new`
+    /// (it used to credit 8 untested pairs in a row, then fail one, forever).
     #[test]
-    fn small_frames_skip_the_comb_only_for_a_few_pairs() {
+    fn small_frames_are_refused_for_the_comb_check() {
         let sensor = crate::synth::Sensor::iphone17_like(128, 128);
         let mut rng = Rng::new(0x5A11);
         let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
@@ -1694,26 +1703,14 @@ mod tests {
             "{}",
             cal.gain_step
         );
-        let mut g = Generator::new(cal, Config::default()).unwrap();
-        // 4096 red pixels a pair: every pair is untestable.
-        for _ in 0..2 * COMB_MAX_UNTESTED {
-            g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        // 4096 red pixels, a few masked; 10,000 / 0.95 rounds up to 10,527.
+        match Generator::new(cal, Config::default()) {
+            Err(ConfigError::TooFewPixels { clean, needed }) => {
+                assert!(clean <= 4096 && clean > 4000, "{clean}");
+                assert_eq!(needed, 10_527);
+            }
+            other => panic!("{:?}", other.map(|_| ())),
         }
-        let ev = g.drain_events();
-        assert!(ev.is_empty(), "{ev:?}");
-        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
-        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
-        let ev = g.drain_events();
-        assert!(
-            matches!(
-                ev.as_slice(),
-                [HealthEvent::Comb {
-                    measured_step: None,
-                    ..
-                }]
-            ),
-            "{ev:?}"
-        );
     }
 
     /// Calibration records the comb the sensor has, and the live check refuses a step that

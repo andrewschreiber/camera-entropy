@@ -597,8 +597,8 @@ pub enum HealthEvent {
     /// dither). Checked per frame pair: one block's 4096 differences are too few to measure a
     /// partial comb reliably (iPhone 13 mini, 1200 sampled blocks: the peak fell to 0.13
     /// against a floor of 0.125, and some blocks reported twice the step). `measured_step` is
-    /// `None` for a stuck pair (fewer than two distinct differences) or after more than 8 pairs
-    /// in a row with too few differences to test.
+    /// `None` for a stuck pair (fewer than two distinct differences) or a pair with too few
+    /// differences to test (a backstop: `Generator::new` refuses a frame that could give one).
     Comb {
         frame: u64,
         measured_step: Option<f64>,

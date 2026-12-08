@@ -184,8 +184,9 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
      periodogram `C(P) = |mean exp(2πi d/P)|` of the signed differences, P = 2..64 DN, peak
      above the running minimum over longer periods; the modulus ignores a common offset in
      `d`, such as a brightness change between the two frames). Calibration records it; the
-     live check runs per frame pair. A pair with fewer than 10,000 differences is untestable,
-     up to 8 pairs in a row; the ninth fails. (Changed
+     live check runs per frame pair. `Generator::new` refuses a calibration with fewer than
+     10,527 unmasked clean-plane pixels (`ConfigError::TooFewPixels`), so every pair can test
+     the comb; a pair that still has too few differences fails hard. (Changed
      2026-12-08: the old estimator took the median gap between raw codes with ≥ 1 % of the
      peak count, per block. On the iPhone 13 mini, smear around a ~14.27 DN grid filled every
      code and it said 1. Differences cancel each pixel's grid offset; one block's 4096
