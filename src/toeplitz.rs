@@ -22,8 +22,9 @@
 //! - Chebyshev on `Delta_s^2`: `P_s[Delta_s > eps] <= 2^(m - k - 2) / eps^2`. With
 //!   `eps = 2^-eps_log2` and that chance at most `delta = 2^-SEED_DELTA_LOG2`,
 //!   `m = floor(k - 2 eps_log2 - SEED_DELTA_LOG2 + 2)` ([`output_len`]): 190 bits below `k` at
-//!   `eps = delta = 2^-64`, 62 more than the 128 of a fresh seed. (Markov on `Delta_s` would
-//!   cost `2 log2(1/delta)`, 128 more.)
+//!   `eps = delta = 2^-64`, 62 more than the 128 of a fresh seed. (Markov on `Delta_s`, with
+//!   `E_s[Delta_s] <= sqrt(E_s[Delta_s^2]) <= 2^((m - k)/2 - 1)`, would need
+//!   `m <= k - 2 eps_log2 - 2 SEED_DELTA_LOG2 + 2 = k - 254`: 64 bits more than Chebyshev.)
 //! - A session reuses the seed for `N` blocks. With `Delta_i` the distance of block `i` given
 //!   the earlier blocks' inputs (each block has `H_min >= k_i` given them), the hybrid argument
 //!   gives `Delta_total(s) <= sum_i Delta_i(s)`, so `E_s[Delta_total^2] <= N sum_i E_s[Delta_i^2]

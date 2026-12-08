@@ -604,7 +604,8 @@ pub enum HealthEvent {
         measured_step: Option<f64>,
         expected_step: f64,
     },
-    /// The block passed every test but `k <= 2 log2(1/eps)`.
+    /// The block passed every test but `k <= toeplitz::overhead_bits(eps_log2)` (190 bits at
+    /// `eps = 2^-64`), so it would give no output.
     InsufficientEntropy {
         block: u64,
         k: f64,
