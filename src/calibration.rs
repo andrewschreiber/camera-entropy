@@ -146,6 +146,14 @@ pub enum CalError {
     NoComb,
     PtcFit(&'static str),
     Decode(&'static str),
+    /// A stored calibration from an older estimator (`found` is its format version, `current`
+    /// this build's). Its numbers were measured by code that no longer runs (`VCAL1` recorded
+    /// the comb step from raw codes, which gave 1 on the iPhone 13 mini's 14.27 DN grid):
+    /// recalibrate.
+    Stale {
+        found: u32,
+        current: u32,
+    },
     /// The levels' mean signals (DN above black, clean planes) span less than
     /// `CalConfig::min_level_ratio`.
     LevelsTooClose {
@@ -167,6 +175,11 @@ impl std::fmt::Display for CalError {
                 "the light did not change between calibration levels (mean signal {dimmest:.1} \
                  to {brightest:.1} DN, needs {needed}x): in face-down mode lay the phone face \
                  down on white paper; in lit-scene mode change the light between levels"
+            ),
+            CalError::Stale { found, current } => write!(
+                f,
+                "the stored calibration is format {found}, from an older estimator; this build \
+                 needs format {current}: recalibrate"
             ),
             _ => write!(f, "{self:?}"),
         }
@@ -499,7 +512,15 @@ impl LevelStats {
     }
 }
 
-const MAGIC: &[u8; 8] = b"VCAL1\0\0\0";
+/// Version of the stored calibration format, and of the estimators behind its numbers. Bump it
+/// whenever calibration measures a stored value differently, so an old calibration is refused
+/// as [`CalError::Stale`] instead of driving the live checks with stale numbers.
+/// - 1: first format.
+/// - 2 (2026-12-08): the comb step comes from pair differences (`health::estimate_step_pooled`);
+///   version 1 took the median gap of raw codes and stored 1 on gridded sensors. The `PtcSlope`
+///   fit weights changed too (model variance).
+pub const CAL_FORMAT_VERSION: u32 = 2;
+const MAGIC: &[u8; 8] = b"VCAL2\0\0\0";
 
 impl Calibration {
     /// Versioned little-endian encoding, for the app to store per device.
@@ -543,7 +564,18 @@ impl Calibration {
 
     pub fn from_bytes(b: &[u8]) -> Result<Calibration, CalError> {
         let mut r = Reader { b, i: 0 };
-        if r.take(8)? != MAGIC {
+        let magic = r.take(8)?;
+        if magic != MAGIC {
+            // "VCALn\0\0\0" with an older n: a known format, measured by older code.
+            if magic[..4] == *b"VCAL" && magic[5..] == [0, 0, 0] && magic[4].is_ascii_digit() {
+                let found = (magic[4] - b'0') as u32;
+                if found < CAL_FORMAT_VERSION {
+                    return Err(CalError::Stale {
+                        found,
+                        current: CAL_FORMAT_VERSION,
+                    });
+                }
+            }
             return Err(CalError::Decode("bad magic"));
         }
         let dl = u16::from_le_bytes(r.arr()?) as usize;
@@ -678,6 +710,21 @@ mod tests {
             cal.h_bound
         );
         assert_eq!(Calibration::from_bytes(&cal.to_bytes()), Ok(cal.clone()));
+        // A calibration stored by an older estimator is refused as stale, not decoded.
+        let mut old = cal.to_bytes();
+        old[..8].copy_from_slice(b"VCAL1\0\0\0");
+        assert_eq!(
+            Calibration::from_bytes(&old),
+            Err(CalError::Stale {
+                found: 1,
+                current: CAL_FORMAT_VERSION
+            })
+        );
+        old[..8].copy_from_slice(b"XCAL1\0\0\0");
+        assert_eq!(
+            Calibration::from_bytes(&old),
+            Err(CalError::Decode("bad magic"))
+        );
     }
 
     /// Regression (first moto g run, 2026-12-07): face-down mode run face up calibrated from a

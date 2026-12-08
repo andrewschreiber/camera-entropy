@@ -19,7 +19,8 @@ Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4
    - **`h_bound`:** the model's `h` at the brightest calibrated bin, optionally capped by an
      external assessment (`CalConfig::assessed_bound`).
 
-   The calibration is stored with `to_bytes` / `from_bytes` (`VCAL1`).
+   The calibration is stored with `to_bytes` / `from_bytes` (`VCAL2`). `from_bytes` refuses an
+   older format as `CalError::Stale`: recalibrate.
 3. **`Generator::new(cal, Config)`**, then `feed(frame)`, `read(&mut buf)`,
    `report()`, `drain_events()`:
    - Frames pair in arrival order (disjoint pairs).
@@ -264,7 +265,10 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       is within N·ε with the same δ (hybrid argument), so `union_eps_log2` keeps its meaning.
     - Open: a source chosen with knowledge of the seed is not covered. SPEC §4 gives the
       analysis for a camera attacker who sets the light; it needs outside review.
-15. **Calibration storage:** `VCAL1` little-endian binary. This format is not in the spec.
+15. **Calibration storage:** `VCAL2` little-endian binary. This format is not in the spec. The
+    version (`CAL_FORMAT_VERSION`) moves whenever calibration measures a stored value
+    differently; an older one loads as `CalError::Stale`. (2 since 2026-12-08: `VCAL1` stored
+    the comb step from raw codes, which was 1 on the iPhone 13 mini, and the old PTC weights.)
 
 ## Open issues
 

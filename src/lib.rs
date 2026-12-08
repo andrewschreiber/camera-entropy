@@ -36,7 +36,7 @@ pub mod model;
 pub mod synth;
 pub mod toeplitz;
 
-pub use calibration::{calibrate, CalConfig, CalError, Calibration, PixelMask};
+pub use calibration::{calibrate, CalConfig, CalError, Calibration, PixelMask, CAL_FORMAT_VERSION};
 pub use frame::{Cfa, FrameError, Plane, RawFrame};
 pub use generator::{BlockClaim, Config, ConfigError, FeedError, Generator, Grade, Report};
 pub use health::{BinStat, DuplicateKind, HealthEvent, PtcMethod};
