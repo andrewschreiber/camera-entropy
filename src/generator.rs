@@ -1154,7 +1154,12 @@ const MODEL_GROSS_HI: f64 = 2.0;
 /// `(2 + kappa) / 2`. The Gaussian chi2 above leaves it out, so it **under**states the true
 /// tails on both sides: `p_null` is too small and the gross tail too small. Both err toward
 /// refusing (the tally refuses grade 0 earlier, the gross test turns hard earlier): this costs
-/// availability, never soundness. The first version folded `kappa` in as fewer degrees of
+/// availability, never soundness. (Quantization pulls the other way: it adds a negative excess
+/// kurtosis of about `-step^4 / (60 V^2)`, `V` the pair difference's variance. So "kurtosis only
+/// widens the spread" holds when `kappa > step^4 / (60 V^2)`, i.e. shot noise dominates a
+/// coarse step; on the iPhone the quantization term is below 1e-3. On a sensor whose step is
+/// coarse next to its shot noise the net kurtosis can be negative and the plain chi2 can
+/// overstate the tails slightly.) The first version folded `kappa` in as fewer degrees of
 /// freedom, `k' = 2k / (2 + kappa)`; a Monte Carlo of Poisson pair differences (n = 50, 1e6
 /// bins, kurtosis 0.02 to 0.74) showed that moment matching overstates the true lower tail
 /// (true 0.45 to 0.9 x the model's at the 1e-4 point), the side where variance is low and the
