@@ -210,6 +210,17 @@ pub struct Report {
     /// Upper bound on the `alarms_90b` an ideal source would raise over the blocks tested
     /// (see [`health::AlarmTally`]).
     pub alarms_90b_expected: f64,
+    /// Blocks dropped for a soft `PtcSlope` or `Fano` failure: outside the tolerance but short
+    /// of the gross range (`PtcSlope { gross: false }`, `Fano { gross: false }`).
+    pub model_alarms: u64,
+    /// Upper bound on the `model_alarms` a source that follows the calibrated model would give
+    /// over the blocks tested (a chi2 tail bound per block, summed).
+    pub model_alarms_expected: f64,
+    /// Pairs dropped for a soft frame-reuse correlation (`DuplicateKind::Correlated { gross:
+    /// false }`).
+    pub reuse_alarms: u64,
+    /// Upper bound on the `reuse_alarms` of independent frames over the pairs tested.
+    pub reuse_alarms_expected: f64,
     pub last: Option<BlockClaim>,
     pub min_k: f64,
     pub min_m: usize,
@@ -220,10 +231,10 @@ pub struct Report {
     pub union_eps_log2: f64,
     pub bytes_out: u64,
     pub bytes_available: usize,
-    /// `Some(Grade::Trng)` once bytes exist, no health test other than the SP 800-90B pair has
-    /// failed in this session, the session never halted, and the count of 90B alarms was
-    /// consistent with the cutoffs' false-alarm rate at every alarm of the session (spec §4; a
-    /// refusal is sticky). Every output block passed every
+    /// `Some(Grade::Trng)` once bytes exist, no hard health test failed in this session, the
+    /// session never halted, and each count of soft failures (90B alarms, soft noise-model
+    /// failures, soft reuse failures) was consistent with its false-alarm bound at every alarm
+    /// of the session (spec §4; a refusal is sticky). Every output block passed every
     /// test either way: a failing block is never output. Otherwise `None`: the output is not
     /// grade 0, and the caller mixes it with a CSPRNG (grade 1) or discards it.
     pub grade: Option<Grade>,
@@ -280,6 +291,14 @@ const BIN_FANO_Z: f64 = 7.0;
 /// Standard errors of the fitted photon-transfer slope allowed beyond the tolerance.
 const PTC_SLOPE_Z: f64 = 6.0;
 
+/// A frame-reuse correlation this large in a row band is a hard failure (when independent
+/// frames give it with chance below 2^-40; with the default 1024-pixel bands, always). A frame
+/// whose band reuses the samples of the previous pair's frame gives about `0.5 x` the reused
+/// share: 0.35 is a reuse of about 70 % of the band (stale rows, tearing). Less is a soft
+/// failure: the pair is dropped and counted; a repeat trips the count after a few (the bound is
+/// about 1e-9 per band) and a persistent one halts.
+const REUSE_GROSS_CORR: f64 = 0.35;
+
 /// Range of `observed / true` variance that a Gaussian sample variance with `k` degrees of
 /// freedom stays inside except with probability about `2 Phi(-z)`: Wilson-Hilferty,
 /// `(chi2_k / k)^(1/3) ~ N(1 - 2/(9k), 2/(9k))`.
@@ -331,10 +350,14 @@ pub struct Generator<S: SeedSource> {
     pairs: u64,
     drops: Drops,
     failures: u64,
-    /// Failures that cost grade 0 by themselves: every failure except a 90B-only block, and
-    /// every halt.
+    /// Failures that cost grade 0 by themselves: every failure except a 90B alarm or a soft
+    /// noise-model or reuse failure, and every halt.
     hard_failures: u64,
     tally: health::AlarmTally,
+    /// Soft `PtcSlope` / `Fano` failures against the model's per-block false-alarm bound.
+    model_tally: health::AlarmTally,
+    /// Soft `DuplicateFrame::Correlated` failures against the per-pair false-alarm bound.
+    reuse_tally: health::AlarmTally,
     /// The current pair's `|v1 - v0|` histogram, for the comb check.
     diffs: health::DiffHistogram,
 }
@@ -459,6 +482,8 @@ impl<S: SeedSource> Generator<S> {
             failures: 0,
             hard_failures: 0,
             tally: health::AlarmTally::default(),
+            model_tally: health::AlarmTally::default(),
+            reuse_tally: health::AlarmTally::default(),
             diffs: health::DiffHistogram::new(),
             cal,
             cfg,
@@ -535,6 +560,10 @@ impl<S: SeedSource> Generator<S> {
             failures: self.failures,
             alarms_90b: self.tally.alarms,
             alarms_90b_expected: self.tally.expected,
+            model_alarms: self.model_tally.alarms,
+            model_alarms_expected: self.model_tally.expected,
+            reuse_alarms: self.reuse_tally.alarms,
+            reuse_alarms_expected: self.reuse_tally.expected,
             last: t.last,
             min_k: fin(t.min_k),
             min_m: if t.min_m == usize::MAX { 0 } else { t.min_m },
@@ -548,8 +577,12 @@ impl<S: SeedSource> Generator<S> {
             },
             bytes_out: t.total_m / 8,
             bytes_available: self.out.len(),
-            grade: (t.total_m > 0 && self.hard_failures == 0 && self.tally.consistent())
-                .then_some(Grade::Trng),
+            grade: (t.total_m > 0
+                && self.hard_failures == 0
+                && self.tally.consistent()
+                && self.model_tally.consistent()
+                && self.reuse_tally.consistent())
+            .then_some(Grade::Trng),
             halted: self.halted,
         }
     }
@@ -585,7 +618,8 @@ impl<S: SeedSource> Generator<S> {
         h.iter().fold(0u64, |a, &x| a.rotate_left(17) ^ x)
     }
 
-    /// Count a failure. `hard`: it costs grade 0 by itself (anything but a 90B-only block).
+    /// Count a failure. `hard`: it costs grade 0 by itself (anything but a block whose failures
+    /// are all 90B alarms or soft noise-model failures, or a soft reuse failure).
     fn note_failure(&mut self, hard: bool) {
         self.failures += 1;
         self.hard_failures += hard as u64;
@@ -610,11 +644,15 @@ impl<S: SeedSource> Generator<S> {
     /// A frame-level failure: drop the pending frame and the partial block, and take a fresh
     /// signal estimate before the next symbols.
     fn frame_failure(&mut self, ev: HealthEvent) {
+        self.frame_failure_tier(ev, true);
+    }
+
+    fn frame_failure_tier(&mut self, ev: HealthEvent, hard: bool) {
         self.pending = None;
         self.est_ok = false;
         self.drop_partial_block();
         self.events.push(ev);
-        self.note_failure(true);
+        self.note_failure(hard);
     }
 
     /// Undo every block completed in the current pair and drop the partial block.
@@ -692,13 +730,34 @@ impl<S: SeedSource> Generator<S> {
             self.frame_failure(HealthEvent::DuplicateFrame { frame: fno, kind });
             return Ok(());
         }
+        // Frame reuse, per row band: soft above max(reuse_min_corr, 6 / sqrt(n)), gross (hard)
+        // at |r| >= REUSE_GROSS_CORR when independent frames give so large an |r| with chance
+        // below 2^-40. A soft failure drops the pair and is counted against the summed
+        // per-band bound (`health::corr_tail`).
+        let (mut p_pair, mut worst) = (0.0, None::<(usize, f64, bool)>);
         for (bi, c) in corr.iter().enumerate() {
-            let r = pearson(c);
-            if c[0] >= 2.0 && r.abs() > self.cfg.reuse_min_corr.max(6.0 / c[0].sqrt()) {
-                let kind = DuplicateKind::Correlated { band: bi, corr: r };
-                self.frame_failure(HealthEvent::DuplicateFrame { frame: fno, kind });
-                return Ok(());
+            if c[0] < 4.0 {
+                continue;
             }
+            let r = pearson(c);
+            let thr = self.cfg.reuse_min_corr.max(6.0 / c[0].sqrt());
+            p_pair += health::corr_tail(c[0], thr);
+            if r.abs() > thr {
+                let gross = r.abs() >= REUSE_GROSS_CORR
+                    && health::corr_tail(c[0], r.abs()) < 2f64.powf(-health::SESSION_ALPHA_LOG2);
+                if worst.is_none_or(|w| (gross, r.abs()) > (w.2, w.1.abs())) {
+                    worst = Some((bi, r, gross));
+                }
+            }
+        }
+        if p_pair > 0.0 {
+            self.reuse_tally
+                .record(p_pair.min(1.0), worst.is_some_and(|w| !w.2));
+        }
+        if let Some((band, corr, gross)) = worst {
+            let kind = DuplicateKind::Correlated { band, corr, gross };
+            self.frame_failure_tier(HealthEvent::DuplicateFrame { frame: fno, kind }, gross);
+            return Ok(());
         }
         let moved_frac = moved as f64 / checked.max(1) as f64;
         if moved_frac > self.cfg.max_motion_fraction {
@@ -815,84 +874,12 @@ impl<S: SeedSource> Generator<S> {
                 pts.push((s, var, n));
             }
         }
-        let shot_den: f64 = pts.iter().map(|p| p.2 * g * p.0).sum();
-        let read_den: f64 = pts.iter().map(|p| p.2 * o).sum();
-        let mut g_measured = g;
-        let evidence = || -> Vec<BinStat> {
-            pts.iter()
-                .map(|p| BinStat {
-                    n: p.2 as u32,
-                    signal_dn: p.0,
-                    var: p.1,
-                })
-                .collect()
-        };
-        if pts.is_empty() || shot_den < read_den {
-            fails.push(HealthEvent::SignalTooLow {
-                block: id,
-                signal_dn: s_all / n_all.max(1.0),
-            });
-        } else {
-            // Fano factor: shot-noise variance over the Poisson prediction, pooled ...
-            let fano = pts.iter().map(|p| p.2 * (p.1 - o)).sum::<f64>() / shot_den;
-            if (fano - 1.0).abs() > self.cfg.fano_tolerance {
-                fails.push(HealthEvent::Fano {
-                    block: id,
-                    factor: fano,
-                    bins: evidence(),
-                });
-            }
-            // ... and per bin where the bin is large enough to say: outside the tolerance, and
-            // outside where the bin's variance estimate can fall by chance.
-            for p in pts
-                .iter()
-                .filter(|p| p.2 >= self.cfg.bin_fano_min_count as f64)
-            {
-                let shot = g * p.0;
-                let f = (p.1 - o) / shot;
-                let (lo, hi) = variance_ratio_bounds(p.2 - 1.0, BIN_FANO_Z);
-                let ratio = p.1 / (o + shot);
-                if (f - 1.0).abs() > self.cfg.fano_tolerance && !(lo..=hi).contains(&ratio) {
-                    fails.push(HealthEvent::BinFano {
-                        block: id,
-                        signal_dn: p.0,
-                        factor: f,
-                        n: p.2 as u32,
-                        var: p.1,
-                        predicted: o + shot,
-                    });
-                }
-            }
-            // Photon-transfer slope: fitted when the block spans enough signal, else anchored.
-            let smin = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
-            let smax = pts.iter().map(|p| p.0).fold(0.0, f64::max);
-            let fit = (pts.len() >= 3 && smax >= self.cfg.ptc_fit_min_span * smin)
-                .then(|| ptc_fit(&pts, g, o))
-                .flatten();
-            // A fitted slope over a few bins scatters by several percent (6.6 % sd on the
-            // synthetic sensor), so the fixed tolerance alone was a 3.4-sd test there; widen
-            // it to `PTC_SLOPE_Z` standard errors. The anchored slope is `g` times the pooled
-            // Fano factor, whose scatter is far inside the tolerance.
-            let (slope, se, method) = match fit {
-                Some((slope, _, se)) => (slope, se, PtcMethod::Fit),
-                None => (g * fano, 0.0, PtcMethod::Anchored),
-            };
-            g_measured = slope;
-            let tol = self.cfg.ptc_tolerance.max(PTC_SLOPE_Z * se / g);
-            if (slope / g - 1.0).abs() > tol {
-                fails.push(HealthEvent::PtcSlope {
-                    block: id,
-                    measured: slope,
-                    expected: g,
-                    method,
-                    se,
-                    tol,
-                    fano,
-                    anchored: g * fano,
-                    bins: evidence(),
-                });
-            }
+        let mc = model_checks(id, &pts, g, o, &self.cfg, s_all / n_all.max(1.0));
+        let g_measured = mc.g_measured;
+        if let Some(p) = mc.p_null {
+            self.model_tally.record(p, mc.soft);
         }
+        fails.extend(mc.fails);
 
         // Live min-entropy: the model at each bin's lower edge, the lowest of the values at the
         // calibrated gain and at the measured gain (on the 1/64 grid either side of it), capped
@@ -985,9 +972,18 @@ impl<S: SeedSource> Generator<S> {
             });
         }
         if !fails.is_empty() {
-            // A block whose only failures are 90B alarms is dropped, but costs grade 0 only
-            // through the session count; any other failure costs it outright.
-            let hard = fails.len() > n_90b;
+            // A block whose only failures are 90B alarms or soft noise-model failures is
+            // dropped, but costs grade 0 only through the session counts; any other failure
+            // costs it outright.
+            let hard = fails.iter().any(|e| {
+                !matches!(
+                    e,
+                    HealthEvent::RepetitionCount { .. }
+                        | HealthEvent::AdaptiveProportion { .. }
+                        | HealthEvent::PtcSlope { gross: false, .. }
+                        | HealthEvent::Fano { gross: false, .. }
+                )
+            });
             self.drops.failed += 1;
             self.events.extend(fails);
             self.block.reset();
@@ -1089,7 +1085,7 @@ fn row_bands(clean_idx: &[u32], w: usize, min_px: usize) -> Vec<usize> {
 }
 
 /// Photon-transfer fit of one block's bins `(signal, variance, n)`: `(slope, intercept, slope
-/// standard error)`.
+/// standard error, c)`, where the slope is `sum c_i var_i`.
 ///
 /// The weights are the inverse sampling variances of the bin variances **under the calibrated
 /// model**, `(n - 1) / (2 (o + g S)^2)`, so the standard error `1 / sqrt(sxx)` is the slope's
@@ -1098,8 +1094,9 @@ fn row_bands(clean_idx: &[u32], w: usize, min_px: usize) -> Vec<usize> {
 /// slope and shrank the standard error together, so the `6 se` band narrowed exactly when the
 /// slope deviated (a simulation of the iPhone 13 mini run: sd of `(slope - g) / se` 1.11,
 /// about 2e-6 false failures per block; with model weights 1.01 and none in 1.9 M blocks).
-/// With model weights the slope is a fixed linear combination of the bin variances.
-fn ptc_fit(pts: &[(f64, f64, f64)], g: f64, o: f64) -> Option<(f64, f64, f64)> {
+/// With model weights the slope is a fixed linear combination of the bin variances, with
+/// coefficients `c_i = w_i (S_i - mean S) / sxx`, and `sum c_i (o + g S_i) = g`.
+fn ptc_fit(pts: &[(f64, f64, f64)], g: f64, o: f64) -> Option<(f64, f64, f64, Vec<f64>)> {
     let w: Vec<_> = pts
         .iter()
         .map(|p| {
@@ -1107,7 +1104,186 @@ fn ptc_fit(pts: &[(f64, f64, f64)], g: f64, o: f64) -> Option<(f64, f64, f64)> {
             (p.0, p.1, (p.2 - 1.0) / (2.0 * v * v))
         })
         .collect();
-    model::wls(&w)
+    let (slope, intercept, se) = model::wls(&w)?;
+    let wsum: f64 = w.iter().map(|p| p.2).sum();
+    let mx = w.iter().map(|p| p.2 * p.0).sum::<f64>() / wsum;
+    let sxx = se.powi(-2);
+    let c = w.iter().map(|p| p.2 * (p.0 - mx) / sxx).collect();
+    Some((slope, intercept, se, c))
+}
+
+/// Outcome of a block's noise-model checks (photon-transfer slope, pooled and per-bin Fano).
+struct ModelChecks {
+    fails: Vec<HealthEvent>,
+    /// The measured slope, for the credit (the calibrated slope when the checks did not run).
+    g_measured: f64,
+    /// Upper bound on the chance that a block from the calibrated model fails the slope or the
+    /// pooled Fano check (`None` when the checks did not run).
+    p_null: Option<f64>,
+    /// A slope or pooled Fano failure short of gross (counted, not hard by itself).
+    soft: bool,
+}
+
+/// `PtcSlope` and `Fano` failures are gross (hard) when the statistic is outside
+/// `[MODEL_GROSS_LO, MODEL_GROSS_HI]` and the model's chance of so large a deviation is below
+/// `2^-SESSION_ALPHA_LOG2`. The live credit clamps the measured gain at 2x calibrated, and a
+/// noise of constant variance reads as about 0.15 of it, so these bounds hold the faults the
+/// checks exist for, while a block between the tolerance and these bounds is a soft failure.
+const MODEL_GROSS_LO: f64 = 0.5;
+const MODEL_GROSS_HI: f64 = 2.0;
+
+/// The noise-model checks of one block over its bins `pts = (signal, variance, n)`.
+///
+/// Null distribution (for the soft tally and the gross test). Under the calibrated model a
+/// bin's variance is `v chi2_k / k`, `v = o + g S`, `k = n - 1`, for Gaussian pair differences.
+/// Shot noise adds an excess kurtosis `kappa = S g^3 / (2 v^2)` to a pair difference (at most
+/// `g^2 / (8 o)`: 0.04 on the iPhone 13 mini), which widens the variance's spread by
+/// `(2 + kappa) / 2`; it is folded in as fewer degrees of freedom, `k' = 2k / (2 + kappa)`
+/// (moment matching, not a bound). Both the fitted slope (model weights) and the pooled Fano
+/// factor are then fixed linear combinations `sum a_i (chi2_k'_i - k'_i)` of independent chi2
+/// terms, and [`health::chi2_sum_tail`] bounds their two-sided tail (Chernoff).
+fn model_checks(
+    id: u64,
+    pts: &[(f64, f64, f64)],
+    g: f64,
+    o: f64,
+    cfg: &Config,
+    signal_mean: f64,
+) -> ModelChecks {
+    let mut fails = Vec::new();
+    let shot_den: f64 = pts.iter().map(|p| p.2 * g * p.0).sum();
+    let read_den: f64 = pts.iter().map(|p| p.2 * o).sum();
+    if pts.is_empty() || shot_den < read_den {
+        fails.push(HealthEvent::SignalTooLow {
+            block: id,
+            signal_dn: signal_mean,
+        });
+        return ModelChecks {
+            fails,
+            g_measured: g,
+            p_null: None,
+            soft: false,
+        };
+    }
+    let evidence = || -> Vec<BinStat> {
+        pts.iter()
+            .map(|p| BinStat {
+                n: p.2 as u32,
+                signal_dn: p.0,
+                var: p.1,
+            })
+            .collect()
+    };
+    // Per bin: predicted variance and the effective degrees of freedom of its estimate.
+    let null: Vec<(f64, f64)> = pts
+        .iter()
+        .map(|p| {
+            let v = (o + g * p.0).max(1e-9);
+            let kappa = (p.0 * g * g * g / (2.0 * v * v)).max(0.0);
+            (v, 2.0 * (p.2 - 1.0) / (2.0 + kappa))
+        })
+        .collect();
+    // fano - 1 = sum n_i (var_i - v_i) / shot_den.
+    let fano_terms: Vec<(f64, f64)> = pts
+        .iter()
+        .zip(&null)
+        .map(|(p, &(v, k))| (p.2 / shot_den * v / k, k))
+        .collect();
+    let gross = |dev: f64, terms: &[(f64, f64)]| {
+        let r = 1.0 + dev;
+        !r.is_finite()
+            || ((r <= MODEL_GROSS_LO || r >= MODEL_GROSS_HI)
+                && health::chi2_sum_tail(terms, dev.abs()) < 2f64.powf(-health::SESSION_ALPHA_LOG2))
+    };
+
+    // Fano factor: shot-noise variance over the Poisson prediction, pooled ...
+    let fano = pts.iter().map(|p| p.2 * (p.1 - o)).sum::<f64>() / shot_den;
+    let p_fano = health::chi2_sum_tail(&fano_terms, cfg.fano_tolerance);
+    if (fano - 1.0).abs() > cfg.fano_tolerance || !fano.is_finite() {
+        fails.push(HealthEvent::Fano {
+            block: id,
+            factor: fano,
+            gross: gross(fano - 1.0, &fano_terms),
+            p_null: p_fano,
+            bins: evidence(),
+        });
+    }
+    // ... and per bin where the bin is large enough to say: outside the tolerance, and
+    // outside where the bin's variance estimate can fall by chance (about 1.3e-12 a side).
+    for p in pts.iter().filter(|p| p.2 >= cfg.bin_fano_min_count as f64) {
+        let shot = g * p.0;
+        let f = (p.1 - o) / shot;
+        let (lo, hi) = variance_ratio_bounds(p.2 - 1.0, BIN_FANO_Z);
+        let ratio = p.1 / (o + shot);
+        if (f - 1.0).abs() > cfg.fano_tolerance && !(lo..=hi).contains(&ratio) {
+            fails.push(HealthEvent::BinFano {
+                block: id,
+                signal_dn: p.0,
+                factor: f,
+                n: p.2 as u32,
+                var: p.1,
+                predicted: o + shot,
+            });
+        }
+    }
+    // Photon-transfer slope: fitted when the block spans enough signal, else anchored.
+    let smin = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    let smax = pts.iter().map(|p| p.0).fold(0.0, f64::max);
+    let fit = (pts.len() >= 3 && smax >= cfg.ptc_fit_min_span * smin)
+        .then(|| ptc_fit(pts, g, o))
+        .flatten();
+    // A fitted slope over a few bins scatters by several percent (6.6 % sd on the synthetic
+    // sensor), so the fixed tolerance alone was a 3.4-sd test there; widen it to
+    // `PTC_SLOPE_Z` standard errors. The anchored slope is `g` times the pooled Fano factor:
+    // the same statistic, so its null terms are Fano's.
+    let (slope, se, method, slope_terms) = match fit {
+        Some((slope, _, se, c)) => {
+            let terms: Vec<(f64, f64)> = c
+                .iter()
+                .zip(&null)
+                .map(|(&ci, &(v, k))| (ci / g * v / k, k))
+                .collect();
+            (slope, se, PtcMethod::Fit, terms)
+        }
+        None => (g * fano, 0.0, PtcMethod::Anchored, fano_terms.clone()),
+    };
+    let tol = cfg.ptc_tolerance.max(PTC_SLOPE_Z * se / g);
+    let p_slope = health::chi2_sum_tail(&slope_terms, tol);
+    if (slope / g - 1.0).abs() > tol || !slope.is_finite() {
+        fails.push(HealthEvent::PtcSlope {
+            block: id,
+            measured: slope,
+            expected: g,
+            method,
+            se,
+            tol,
+            fano,
+            anchored: g * fano,
+            gross: gross(slope / g - 1.0, &slope_terms),
+            p_null: p_slope,
+            bins: evidence(),
+        });
+    }
+    // Chance that the block fails either check under the model: a union bound, except that
+    // an anchored slope and the pooled Fano factor are one statistic.
+    let p_null = match method {
+        PtcMethod::Fit => p_slope + p_fano,
+        PtcMethod::Anchored => {
+            health::chi2_sum_tail(&fano_terms, cfg.ptc_tolerance.min(cfg.fano_tolerance))
+        }
+    };
+    let soft = fails.iter().any(|e| {
+        matches!(
+            e,
+            HealthEvent::PtcSlope { gross: false, .. } | HealthEvent::Fano { gross: false, .. }
+        )
+    });
+    ModelChecks {
+        fails,
+        g_measured: slope,
+        p_null: Some(p_null.min(1.0)),
+        soft,
+    }
 }
 
 fn pearson(s: &[f64; 6]) -> f64 {
@@ -1491,6 +1667,160 @@ mod tests {
         assert_eq!(g.report().total_m, 0);
     }
 
+    /// iPhone-like model and a dim block's bins (17 bins over a 4x span, 32 to 80 symbols, so
+    /// no per-bin Fano test), with variance `o + r g S` (true gain `r` times calibrated).
+    fn model_block(r: f64, rng: Option<&mut Rng>) -> (f64, f64, Vec<(f64, f64, f64)>) {
+        let g = 17.69;
+        let o = (1.84f64 * g).powi(2) + 1.0 / 12.0;
+        let mut rng = rng;
+        let pts = (0..17)
+            .map(|i| {
+                let (s, n) = (60.0 * 2f64.powf(i as f64 / 8.0), 32 + 12 * (i % 5));
+                let v = o + r * g * s;
+                let var = match rng.as_mut() {
+                    Some(rng) => {
+                        let chi2: f64 = (0..n - 1).map(|_| rng.normal().powi(2)).sum();
+                        v * chi2 / (n - 1) as f64
+                    }
+                    None => v,
+                };
+                (s, var, n as f64)
+            })
+            .collect();
+        (g, o, pts)
+    }
+
+    /// Two tiers: a slope or Fano factor between the tolerance and the gross range is soft; a
+    /// gain off by 3x either way is gross.
+    #[test]
+    fn noise_model_failures_are_soft_or_gross() {
+        let cfg = Config::default();
+        let run = |r: f64| {
+            let (g, o, pts) = model_block(r, None);
+            model_checks(7, &pts, g, o, &cfg, 100.0)
+        };
+        let ok = run(1.0);
+        assert!(ok.fails.is_empty() && !ok.soft, "{:?}", ok.fails);
+        let p = ok.p_null.unwrap();
+        // This block is dim (shot variance about equal to read variance) and holds 935 symbols,
+        // so its pooled Fano factor scatters with sd 0.071: the fixed 25 % is 3.5 sd. A Monte
+        // Carlo of it fails 5.2e-4 of blocks; the bound gives 5.4e-3.
+        assert!(p > 5.2e-4 && p < 1e-2, "p_null {p}");
+        let soft = run(1.8);
+        assert!(soft.soft, "{:?}", soft.fails);
+        assert!(soft.fails.iter().all(|e| matches!(
+            e,
+            HealthEvent::Fano { gross: false, .. } | HealthEvent::PtcSlope { gross: false, .. }
+        )));
+        for r in [0.3, 3.0] {
+            let m = run(r);
+            assert!(
+                m.fails.iter().any(|e| matches!(
+                    e,
+                    HealthEvent::Fano { gross: true, .. }
+                        | HealthEvent::PtcSlope { gross: true, .. }
+                )),
+                "gain x{r}: {:?}",
+                m.fails
+            );
+        }
+    }
+
+    /// The per-block bound `p_null` covers the real failure rate of blocks drawn from the
+    /// model. Tolerances shrunk to 6 % so that failures are common enough to count.
+    #[test]
+    fn model_false_alarm_bound_holds() {
+        let cfg = Config {
+            ptc_tolerance: 0.06,
+            fano_tolerance: 0.06,
+            ..Config::default()
+        };
+        let mut rng = Rng::new(0xB0D);
+        let (blocks, mut alarms, mut expected) = (4000, 0u32, 0.0);
+        for _ in 0..blocks {
+            let (g, o, pts) = model_block(1.0, Some(&mut rng));
+            let m = model_checks(0, &pts, g, o, &cfg, 100.0);
+            alarms += m.soft as u32;
+            expected += m.p_null.unwrap();
+            assert!(m.fails.iter().all(|e| !matches!(
+                e,
+                HealthEvent::Fano { gross: true, .. } | HealthEvent::PtcSlope { gross: true, .. }
+            )));
+        }
+        let rate = alarms as f64 / blocks as f64;
+        let bound = expected / blocks as f64;
+        assert!(
+            rate <= bound && bound < 10.0 * rate,
+            "rate {rate}, bound {bound}"
+        );
+    }
+
+    /// A frame that reuses about half of some row bands of the previous pair's frame (r about
+    /// 0.25, above the soft limit, below the gross 0.35) is a soft failure: the pair is
+    /// dropped and counted, and grade 0 stays. Repeated, the count refuses grade 0; persistent,
+    /// the generator halts.
+    #[test]
+    fn partial_frame_reuse_is_soft_and_counted() {
+        let (sensor, cal) = fixture();
+        let mut gen = Generator::new(cal, Config::default(), TestSeed(Rng::new(6))).unwrap();
+        let mut rng = Rng::new(61);
+        let w = sensor.width as usize;
+        // Feed (f0, f1) then (f2, f3) where f3 copies f1 on every other column of rows 40..90.
+        let reuse_pair = |gen: &mut Generator<TestSeed>, rng: &mut Rng| {
+            let f0 = sensor.frame(1000.0, rng);
+            let f1 = sensor.frame(1000.0, rng);
+            let f2 = sensor.frame(1000.0, rng);
+            let mut f3 = sensor.frame(1000.0, rng);
+            for y in 40..90 {
+                for x in (0..w).filter(|x| (x / 2) % 2 == 0) {
+                    f3.samples[y * w + x] = f1.samples[y * w + x];
+                }
+            }
+            for f in [f0, f1, f2, f3] {
+                assert!(matches!(gen.feed(f), Ok(_) | Err(FeedError::Halted)));
+            }
+        };
+        let clean = |gen: &mut Generator<TestSeed>, rng: &mut Rng| {
+            for _ in 0..6 {
+                gen.feed(sensor.frame(1000.0, rng)).unwrap();
+            }
+        };
+        clean(&mut gen, &mut rng);
+        reuse_pair(&mut gen, &mut rng);
+        clean(&mut gen, &mut rng);
+        let ev = gen.drain_events();
+        assert!(
+            ev.len() == 1
+                && matches!(
+                    ev[0],
+                    HealthEvent::DuplicateFrame {
+                        kind: DuplicateKind::Correlated { gross: false, .. },
+                        ..
+                    }
+                ),
+            "{ev:?}"
+        );
+        let r = gen.report();
+        assert!(
+            r.reuse_alarms == 1 && r.reuse_alarms_expected > 0.0,
+            "{r:?}"
+        );
+        assert!(r.reuse_alarms_expected < 1e-6, "{r:?}");
+        assert_eq!(r.grade, Some(Grade::Trng), "{r:?}");
+        for _ in 0..6 {
+            reuse_pair(&mut gen, &mut rng);
+            clean(&mut gen, &mut rng);
+        }
+        let r = gen.report();
+        assert!(r.reuse_alarms >= 6 && !r.halted, "{r:?}");
+        assert_eq!(r.grade, None, "{r:?}");
+        // Persistent: every pair reuses, nothing passes in between, and the generator halts.
+        for _ in 0..20 {
+            reuse_pair(&mut gen, &mut rng);
+        }
+        assert!(gen.report().halted);
+    }
+
     /// Regression (iPhone 13 mini run, 2026-12-08: two `PtcSlope` failures in 337,908 blocks,
     /// slope / g 0.623 and 1.398). With the bins' measured variances as fit weights, a bin low
     /// by chance pulled the slope and shrank its standard error, so `(slope - g) / se` spread
@@ -1517,7 +1847,7 @@ mod tests {
                     (s, (o + g * s) * chi2 / k as f64, n as f64)
                 })
                 .collect();
-            let (slope, _, se) = ptc_fit(&pts, g, o).unwrap();
+            let (slope, _, se, _) = ptc_fit(&pts, g, o).unwrap();
             let z = (slope - g) / se;
             sum += z;
             sum2 += z * z;

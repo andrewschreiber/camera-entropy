@@ -225,7 +225,16 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       each alarm and is sticky: later clean blocks raise `lambda` but do not bring grade 0
       back. `lambda` is a worst-case bound (a uniform source), so this count is not a
       sensitive detector of a slow loss; the per-block drops and the noise-model checks are.
-    - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no other health test failed,
+    - Two tiers for the photon-transfer slope, the pooled Fano factor and frame reuse
+      (changed 2026-12-08, after a false `PtcSlope` on the iPhone 13 mini cost a session grade
+      0). Gross failures (slope or Fano outside [0.5, 2] × calibrated with model chance below
+      2^-40; reuse |r| ≥ 0.35) are hard. Failures between the tolerance and the gross range
+      drop the block or pair and are counted (`model_alarms`, `reuse_alarms`) against summed
+      per-block or per-pair bounds (`health::chi2_sum_tail` on the chi2 combination the slope
+      and Fano statistics are under the model; `health::corr_tail` for the correlation), with
+      the 90B rule (Chernoff, 2^-40, sticky). On real iPhone block layouts the per-block bound
+      is 6.2e-8; per pair, reuse is 5.9e-7. A halt still costs grade 0. SPEC §4 has the math.
+    - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no hard health test failed,
       the session never halted, and the 90B count is consistent. Otherwise it is `None`.
       `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give
       the count and `lambda`. A seed-source error is not a health failure. To regain grade 0,

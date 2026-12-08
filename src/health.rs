@@ -13,6 +13,8 @@
 //! catch only grosser failures; the session count makes the false alarms harmless instead.
 //! - Photon-transfer slope, Fano factor, digital-gain comb and frame-duplicate checks are run by
 //!   the generator; their failure events are defined here.
+//! - The same tally ([`AlarmTally`]) counts soft photon-transfer / Fano failures against
+//!   [`chi2_sum_tail`] and soft frame-reuse failures against [`corr_tail`] (two tiers, SPEC §4).
 
 /// `-log2(alpha)` for both 90B tests.
 pub const ALPHA_LOG2: f64 = 20.0;
@@ -170,6 +172,85 @@ impl AlarmTally {
     pub fn consistent(&self) -> bool {
         !self.refused && self.tail_log2() >= -SESSION_ALPHA_LOG2
     }
+}
+
+/// Upper bound on `P[|Y| >= y]` for `Y = sum a_i (X_i - k_i)`, `X_i ~ chi2(k_i)` independent,
+/// given `terms = (a_i, k_i)` (any signs, `k_i > 0` real) and `y > 0`.
+///
+/// Each side is the Chernoff bound `min_t exp(-t y + ln E e^(tY))` with
+/// `ln E e^(tY) = sum -(k_i / 2) ln(1 - 2 t a_i) - t a_i k_i` (`2 t a_i < 1`); the minimum of this
+/// convex function is found by golden-section search. The two sides are added.
+pub fn chi2_sum_tail(terms: &[(f64, f64)], y: f64) -> f64 {
+    if y.is_nan() || y <= 0.0 {
+        return 1.0;
+    }
+    let side = |sign: f64| -> f64 {
+        let f = |t: f64| -> f64 {
+            let mut l = -t * y;
+            for &(a, k) in terms {
+                let a = sign * a;
+                l += -0.5 * k * (-2.0 * t * a).ln_1p() - t * a * k;
+            }
+            l
+        };
+        let amax = terms.iter().map(|t| sign * t.0).fold(0.0, f64::max);
+        let hi = if amax > 0.0 {
+            0.5 / amax * (1.0 - 1e-9)
+        } else {
+            // Y <= sum |a| k: beyond it the chance is 0; below it the minimum is finite.
+            let cap: f64 = terms.iter().map(|t| (sign * t.0).abs() * t.1).sum();
+            if y >= cap {
+                return 0.0;
+            }
+            let mut t = 1.0 / cap.max(1e-300);
+            for _ in 0..200 {
+                if f(2.0 * t) >= f(t) {
+                    break;
+                }
+                t *= 2.0;
+            }
+            2.0 * t
+        };
+        let (mut lo, mut up) = (0.0, hi);
+        let r = 0.5 * (5f64.sqrt() - 1.0);
+        let (mut x1, mut x2) = (up - r * (up - lo), lo + r * (up - lo));
+        let (mut f1, mut f2) = (f(x1), f(x2));
+        for _ in 0..90 {
+            if f1 < f2 {
+                up = x2;
+                (x2, f2) = (x1, f1);
+                x1 = up - r * (up - lo);
+                f1 = f(x1);
+            } else {
+                lo = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo + r * (up - lo);
+                f2 = f(x2);
+            }
+        }
+        f1.min(f2).min(0.0).exp()
+    };
+    (side(1.0) + side(-1.0)).min(1.0)
+}
+
+/// Upper bound on `P[|r| >= thr]` for the sample correlation `r` of `n` pairs from two
+/// independent Gaussian samples (`r^2 ~ Beta(1/2, (n - 2) / 2)`):
+/// `P[r^2 >= u] <= u^(-1/2) (1 - u)^(m/2) / ((m/2) B(1/2, m/2))`, `m = n - 2`.
+pub fn corr_tail(n: f64, thr: f64) -> f64 {
+    let m = n - 2.0;
+    let u = thr * thr;
+    if m < 1.0 || u.is_nan() || u <= 0.0 {
+        return 1.0;
+    }
+    if u >= 1.0 {
+        return 0.0;
+    }
+    let ln_c = crate::model::ln_gamma((m + 1.0) / 2.0)
+        - crate::model::ln_gamma(0.5)
+        - crate::model::ln_gamma(m / 2.0);
+    (ln_c - 0.5 * u.ln() + 0.5 * m * (-u).ln_1p() - (m / 2.0).ln())
+        .exp()
+        .min(1.0)
 }
 
 /// Longest run of identical consecutive symbols, if it reaches `cutoff`.
@@ -363,7 +444,9 @@ pub enum DuplicateKind {
     NearIdentical { fraction: f64 },
     /// In one row band, the pair difference correlates with the previous pair's difference: the
     /// frame reuses samples of an earlier frame (stale rows, tearing).
-    Correlated { band: usize, corr: f64 },
+    /// `gross`: `|corr|` reached the hard limit (a reuse of most of the band); otherwise the
+    /// pair is dropped and counted.
+    Correlated { band: usize, corr: f64, gross: bool },
 }
 
 /// A health-test failure. Every failure drops the block it touches.
@@ -413,6 +496,11 @@ pub enum HealthEvent {
         fano: f64,
         /// The slope anchored to the calibrated intercept, `expected * fano`.
         anchored: f64,
+        /// Outside `[0.5, 2] x expected` and beyond what the model gives with chance 2^-40: a
+        /// hard failure. Otherwise soft: the pair is dropped and the block counted.
+        gross: bool,
+        /// Upper bound on the chance that a block from the calibrated model fails this check.
+        p_null: f64,
         /// The bins that entered the check.
         bins: Vec<BinStat>,
     },
@@ -420,6 +508,10 @@ pub enum HealthEvent {
     Fano {
         block: u64,
         factor: f64,
+        /// Outside `[0.5, 2]` and beyond what the model gives with chance 2^-40 (hard).
+        gross: bool,
+        /// Upper bound on the chance that a block from the calibrated model fails this check.
+        p_null: f64,
         /// The bins that entered the pooled factor.
         bins: Vec<BinStat>,
     },
@@ -577,6 +669,71 @@ mod tests {
         }
         assert!(t.tail_log2() >= -SESSION_ALPHA_LOG2, "{t:?}");
         assert!(t.refused && !t.consistent(), "{t:?}");
+    }
+
+    /// The chi2 Chernoff bound is an upper bound and not loose by orders of magnitude: one
+    /// chi2(10) (exact `P[X >= 29.588]` = 1e-3, bound 0.0127), and a mixed-sign sum checked by Monte Carlo.
+    #[test]
+    fn chi2_sum_tail_bounds() {
+        let p = chi2_sum_tail(&[(1.0, 10.0)], 29.588 - 10.0);
+        // Chernoff is loose by a factor of about sqrt(k) here: e^(-(k/2)(r - 1 - ln r)).
+        assert!((1e-3..2e-2).contains(&p), "{p}");
+        let terms = [(0.02, 40.0), (-0.015, 60.0), (0.01, 120.0), (-0.03, 31.0)];
+        let mut rng = crate::synth::Rng::new(0xC41);
+        let trials = 200_000;
+        let y = 1.6; // about 3 sd
+        let mut hits = 0;
+        for _ in 0..trials {
+            let s: f64 = terms
+                .iter()
+                .map(|&(a, k)| {
+                    let x: f64 = (0..k as usize).map(|_| rng.normal().powi(2)).sum();
+                    a * (x - k)
+                })
+                .sum();
+            hits += (s.abs() >= y) as u32;
+        }
+        let emp = hits as f64 / trials as f64;
+        let bound = chi2_sum_tail(&terms, y);
+        assert!(
+            emp <= bound && bound < 20.0 * emp,
+            "empirical {emp}, bound {bound}"
+        );
+    }
+
+    /// The correlation tail bound holds (Monte Carlo at n = 64) and gives the quoted per-band
+    /// rate at the default reuse threshold.
+    #[test]
+    fn corr_tail_bounds() {
+        let mut rng = crate::synth::Rng::new(0xC0);
+        let (n, thr, trials) = (64usize, 0.33, 100_000);
+        let mut hits = 0;
+        for _ in 0..trials {
+            let mut acc = [0f64; 5];
+            for _ in 0..n {
+                let (x, y) = (rng.normal(), rng.normal());
+                acc = [
+                    acc[0] + x,
+                    acc[1] + y,
+                    acc[2] + x * y,
+                    acc[3] + x * x,
+                    acc[4] + y * y,
+                ];
+            }
+            let nf = n as f64;
+            let cov = acc[2] - acc[0] * acc[1] / nf;
+            let r =
+                cov / ((acc[3] - acc[0] * acc[0] / nf) * (acc[4] - acc[1] * acc[1] / nf)).sqrt();
+            hits += (r.abs() >= thr) as u32;
+        }
+        let emp = hits as f64 / trials as f64;
+        let bound = corr_tail(n as f64, thr);
+        assert!(
+            emp <= bound && bound < 3.0 * emp,
+            "empirical {emp}, bound {bound}"
+        );
+        let p = corr_tail(1024.0, 6.0 / 32.0);
+        assert!((1.0e-9..2.0e-9).contains(&p), "{p}");
     }
 
     fn diff_hist(ds: impl IntoIterator<Item = i32>) -> DiffHistogram {
