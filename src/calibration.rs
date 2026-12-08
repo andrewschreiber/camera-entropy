@@ -387,6 +387,17 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
     if ptc_slope <= 0.0 {
         return Err(CalError::PtcFit("variance does not grow with signal"));
     }
+    // A frame's variance is at least the quantization's `step^2 / 12`, but the fitted intercept
+    // can fall below it, even below 0, when read noise is small next to the fit's noise
+    // (review 2026-12-08: a synthetic sensor with no read noise, whose electron lattice reads
+    // as a 7.8 DN step and so has a floor near 5.1, gave -9.9 to 15.8 DN^2 over 12 seeds, 5 of
+    // them <= 0). An intercept near 0 made the model weights `1 / (o + g S)^2` blow up at low
+    // signal. Raise it to the floor. The credit does not use it (`model::h_diff` takes the
+    // slope and the step). A larger intercept lowers the signal lower bound, widens the
+    // saturation margin, and raises the variance the noise-model checks and the pixel mask
+    // expect: all toward refusing. It also widens the scene-change threshold, by at most
+    // `step / sqrt(12)` in sd, which is lenient but small.
+    let ptc_intercept = ptc_intercept.max(gain_step * gain_step / 12.0);
     let read_noise_e = (ptc_intercept - gain_step * gain_step / 12.0)
         .max(0.0)
         .sqrt()

@@ -388,9 +388,11 @@ impl Generator {
         if !(cfg.signal_z >= 0.0 && cfg.motion_z > 0.0) {
             return Err(ConfigError::Invalid("signal_z and motion_z out of range"));
         }
+        // The intercept is at least the quantization variance `step^2 / 12` (calibrate raises a
+        // lower fit to it): an intercept near 0 would make the noise-model weights blow up.
         if !(cal.gain_step >= 1.0
             && cal.ptc_slope > 0.0
-            && cal.ptc_intercept >= 0.0
+            && cal.ptc_intercept >= cal.gain_step * cal.gain_step / 12.0
             && cal.h_bound >= 0.0)
         {
             return Err(ConfigError::Invalid("calibration values out of range"));
@@ -1620,6 +1622,52 @@ mod tests {
             clean(&mut gen, &mut rng2);
         }
         assert_eq!(gen.report().grade, None);
+    }
+
+    /// Review 2026-12-08: with no read noise the fitted photon-transfer intercept can come out
+    /// at or below 0. Calibration raises it to the quantization floor `step^2 / 12`, and
+    /// `Generator::new` refuses a calibration below that floor. (With no read noise the
+    /// electron lattice itself shows as a comb, so the measured step here is the conversion
+    /// gain, about 7.8 DN, and the floor about 5.08 DN^2.)
+    #[test]
+    fn intercept_is_kept_at_the_quantization_floor() {
+        let mut sensor = crate::synth::Sensor::iphone17_like(256, 192);
+        sensor.read_e = 0.0;
+        sensor.step = 1.0;
+        let cfg = crate::CalConfig {
+            max_plane_corr: 0.05,
+            only_planes: Some(vec![crate::Plane::R]),
+            ..Default::default()
+        };
+        // Over these 12 seeds the raw fit gave -9.9 to 15.8 DN^2, 5 of them <= 0.
+        let cals: Vec<crate::Calibration> = (0..12)
+            .map(|seed| {
+                let mut rng = crate::synth::Rng::new(seed);
+                let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
+                    .iter()
+                    .map(|&s| (0..16).map(|_| sensor.frame(s, &mut rng)).collect())
+                    .collect();
+                crate::calibrate(&levels, &cfg).unwrap()
+            })
+            .collect();
+        let floor = |c: &crate::Calibration| c.gain_step * c.gain_step / 12.0;
+        assert!(cals.iter().all(|c| c.ptc_intercept >= floor(c)));
+        let floored = cals.iter().filter(|c| c.ptc_intercept == floor(c)).count();
+        assert!(floored >= 5, "{floored}");
+        let cal = cals
+            .into_iter()
+            .find(|c| c.ptc_intercept == floor(c))
+            .unwrap();
+        assert_eq!(cal.read_noise_e, 0.0);
+        assert!(Generator::new(cal.clone(), Config::default()).is_ok());
+        for o in [0.0, -1.0, 0.5 * floor(&cal)] {
+            let mut bad = cal.clone();
+            bad.ptc_intercept = o;
+            assert!(matches!(
+                Generator::new(bad, Config::default()),
+                Err(ConfigError::Invalid(_))
+            ));
+        }
     }
 
     /// NIT (review 2026-12-08): a pair with fewer than `health::COMB_MIN_DIFFS` usable
