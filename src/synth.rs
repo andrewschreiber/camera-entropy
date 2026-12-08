@@ -182,7 +182,7 @@ impl Sensor {
 /// Test fixture: an iPhone-17-like sensor and its calibration from four brightness levels.
 #[cfg(test)]
 pub(crate) fn fixture() -> (Sensor, crate::Calibration) {
-    let sensor = Sensor::iphone17_like(192, 128);
+    let sensor = Sensor::iphone17_like(256, 192);
     let mut rng = Rng::new(0xCA11_B8A7);
     let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
         .iter()

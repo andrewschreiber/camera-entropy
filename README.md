@@ -179,14 +179,18 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
    - The tests run per block, not continuously across blocks.
 7. **Comb check:**
    - The step is the period of the lattice the same-pixel pair differences sit on (a
-     periodogram `C(P) = mean cos(2π d/P)`, P = 2..64 DN, peak above the running minimum over
-     longer periods). Calibration records it; the live check runs per frame pair. (Changed
+     periodogram `C(P) = |mean exp(2πi d/P)|` of the signed differences, P = 2..64 DN, peak
+     above the running minimum over longer periods; the modulus ignores a common offset in
+     `d`, such as a brightness change between the two frames). Calibration records it; the
+     live check runs per frame pair. A pair with fewer than 10,000 differences is untestable,
+     up to 8 pairs in a row; the ninth fails. (Changed
      2026-12-08: the old estimator took the median gap between raw codes with ≥ 1 % of the
      peak count, per block. On the iPhone 13 mini, smear around a ~14.27 DN grid filled every
      code and it said 1. Differences cancel each pixel's grid offset; one block's 4096
      differences were too few for a partial grid, so the check moved to the pair.)
-   - Regression fixture: `testdata/iphone13mini-red-pairdiff.txt`, the `|d|` histogram of one
-     real red-plane pair (589,824 pixels), estimated at 14.27 ± 1 %.
+   - Regression fixture: `testdata/iphone13mini-red-pairdiff.txt`, the signed `d` histogram of
+     one real red-plane pair (589,824 pixels), estimated at 14.24 (14.27 ± 1 %), also with
+     every `d` shifted by 4 to 100 DN.
    - A measured step either side of the calibrated one by more than 5 % fails: coarser
      over-credits when the gain is below the step, finer or none means the comb was filled.
    - A calibration stored before this change on a gridded sensor recorded step 1 and now fails

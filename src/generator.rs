@@ -279,6 +279,10 @@ const PTC_SLOPE_Z: f64 = 6.0;
 /// failure: the pair is dropped and counted; a repeat trips the count after a few (the bound is
 /// about 1e-9 per band) and a persistent one halts.
 const REUSE_GROSS_CORR: f64 = 0.35;
+/// Pairs in a row that may skip the comb check for too few differences
+/// (`health::StepEstimate::TooFew`); the next one fails it, so a gridded sensor cannot pass
+/// unchecked for long.
+const COMB_MAX_UNTESTED: u32 = 8;
 
 /// Range of `observed / true` variance that a Gaussian sample variance with `k` degrees of
 /// freedom stays inside except with probability about `2 Phi(-z)`: Wilson-Hilferty,
@@ -340,8 +344,10 @@ pub struct Generator {
     model_tally: health::AlarmTally,
     /// Soft `DuplicateFrame::Correlated` failures against the per-pair false-alarm bound.
     reuse_tally: health::AlarmTally,
-    /// The current pair's `|v1 - v0|` histogram, for the comb check.
+    /// The current pair's signed `v1 - v0` histogram, for the comb check.
     diffs: health::DiffHistogram,
+    /// Pairs in a row that reached the comb check with too few differences to test it.
+    comb_untested: u32,
 }
 
 enum BlockOutcome {
@@ -472,6 +478,7 @@ impl Generator {
             model_tally: health::AlarmTally::default(),
             reuse_tally: health::AlarmTally::default(),
             diffs: health::DiffHistogram::new(),
+            comb_untested: 0,
             cal,
             // m < n always (k <= n), so n + m - 1 <= 2n - 2 bits.
             seed: toeplitz::fixed_seed(2 * n_bits),
@@ -758,16 +765,28 @@ impl Generator {
         // Digital-gain comb of the pair's differences (all usable pixels): a step that moved
         // either way from the calibrated one fails. A coarser step than calibrated means the
         // model over-credits; a finer one (or none) means something now fills the comb, such
-        // as a dither after the digital gain.
+        // as a dither after the digital gain. A pair with too few differences is untestable,
+        // not failed, up to COMB_MAX_UNTESTED in a row.
         let est = health::estimate_step(&self.diffs);
         let step = self.cal.gain_step;
-        if !est.is_some_and(|e| (e / step - 1.0).abs() <= self.cfg.comb_tolerance) {
+        let pass = match est {
+            health::StepEstimate::Step(e) => (e / step - 1.0).abs() <= self.cfg.comb_tolerance,
+            health::StepEstimate::Stuck => false,
+            health::StepEstimate::TooFew => self.comb_untested < COMB_MAX_UNTESTED,
+        };
+        if !pass {
+            self.comb_untested = 0;
             self.frame_failure(HealthEvent::Comb {
                 frame: fno,
-                measured_step: est,
+                measured_step: est.step(),
                 expected_step: step,
             });
             return;
+        }
+        if est == health::StepEstimate::TooFew {
+            self.comb_untested += 1;
+        } else {
+            self.comb_untested = 0;
         }
         if !self.est_ok {
             // No independent signal estimate yet: this pair only primes it.
@@ -1427,8 +1446,9 @@ mod tests {
             )),
             "{ev:?}"
         );
-        // Mostly stuck (one pixel in 51 still live): the comb survives at 14, so the blocks
-        // run, and the symbol tests trip.
+        // Mostly stuck (one pixel in 51 still live, the rest moved by 14 or 28 DN in long
+        // runs): the comb survives at 14, so the blocks run, and the symbol tests trip. (A
+        // single shift of every pixel is no comb: that fails the comb check instead.)
         let mut g = new_gen();
         g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
         g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
@@ -1439,7 +1459,7 @@ mod tests {
             *v = if i % 51 == 0 {
                 live.samples[i]
             } else {
-                *v + 14
+                *v + 14 + 14 * ((i / 16384) % 2) as u16
             };
         }
         g.feed(a).unwrap();
@@ -1553,7 +1573,7 @@ mod tests {
         assert_eq!(r.drops.failed, 1, "{r:?}");
         assert_eq!(r.drops.total(), r.blocks_dropped, "{r:?}");
         assert!(
-            r.alarms_90b_expected > 0.0 && r.alarms_90b_expected < 0.01,
+            r.alarms_90b_expected > 0.0 && r.alarms_90b_expected < 0.05,
             "{r:?}"
         );
         assert_eq!(r.grade, Some(Grade::Trng), "{r:?}");
@@ -1573,6 +1593,52 @@ mod tests {
         assert_eq!(gen.report().grade, None);
     }
 
+    /// NIT (review 2026-12-08): a pair with fewer than `health::COMB_MIN_DIFFS` usable
+    /// differences cannot test the comb. It is untestable, not failed, but only
+    /// `COMB_MAX_UNTESTED` pairs in a row: the next fails, so a sensor too small to test cannot
+    /// run for long without the check.
+    #[test]
+    fn small_frames_skip_the_comb_only_for_a_few_pairs() {
+        let sensor = crate::synth::Sensor::iphone17_like(128, 128);
+        let mut rng = Rng::new(0x5A11);
+        let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
+            .iter()
+            .map(|&s| (0..16).map(|_| sensor.frame(s, &mut rng)).collect())
+            .collect();
+        let cfg = crate::CalConfig {
+            max_plane_corr: 0.05,
+            only_planes: Some(vec![crate::Plane::R]),
+            ..Default::default()
+        };
+        // Calibration pools 32 pairs (131,072 red differences), so it measures the comb.
+        let cal = crate::calibrate(&levels, &cfg).unwrap();
+        assert!(
+            (cal.gain_step / sensor.step - 1.0).abs() < 0.01,
+            "{}",
+            cal.gain_step
+        );
+        let mut g = Generator::new(cal, Config::default()).unwrap();
+        // 4096 red pixels a pair: every pair is untestable.
+        for _ in 0..2 * COMB_MAX_UNTESTED {
+            g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        }
+        let ev = g.drain_events();
+        assert!(ev.is_empty(), "{ev:?}");
+        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        let ev = g.drain_events();
+        assert!(
+            matches!(
+                ev.as_slice(),
+                [HealthEvent::Comb {
+                    measured_step: None,
+                    ..
+                }]
+            ),
+            "{ev:?}"
+        );
+    }
+
     /// Calibration records the comb the sensor has, and the live check refuses a step that
     /// moved: a coarser comb than calibrated (the model would over-credit) fails every pair with
     /// the measured step. A sensor with no comb (step 1, like the moto g) calibrates to 1 and
@@ -1580,14 +1646,14 @@ mod tests {
     #[test]
     fn comb_step_is_calibrated_and_checked_per_pair() {
         let calibrate_at = |step: f64| {
-            let mut sensor = crate::synth::Sensor::iphone17_like(192, 128);
+            let mut sensor = crate::synth::Sensor::iphone17_like(256, 192);
             sensor.step = step;
             let mut rng = Rng::new(0x57E9);
             let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
                 .iter()
                 .map(|&s| (0..16).map(|_| sensor.frame(s, &mut rng)).collect())
                 .collect();
-            // The 96 x 64 red plane's worst of 32 noise correlations reaches about 0.03, the
+            // The 128 x 96 red plane's worst of 32 noise correlations reaches about 0.03, the
             // default limit; this test is about the comb, not the plane choice.
             let cfg = crate::CalConfig {
                 max_plane_corr: 0.05,

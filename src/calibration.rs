@@ -141,7 +141,8 @@ pub enum CalError {
     NoCleanPlane {
         corr: [f64; 4],
     },
-    /// Fewer than two occupied codes: a stuck or empty sensor.
+    /// The comb could not be measured: fewer than two distinct pair differences (a stuck or
+    /// empty sensor) or fewer than `health::COMB_MIN_DIFFS` of them.
     NoComb,
     PtcFit(&'static str),
     Decode(&'static str),
@@ -311,20 +312,25 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
     }
 
     // 2. Gain step from the clean planes' pair differences (unclipped), which keep each pixel's
-    //    grid offset out (see `health::estimate_step`).
-    let mut diffs = health::DiffHistogram::new();
+    //    grid offset out, one histogram per pair so a brightness change between the two frames
+    //    of a pair cannot fake or hide a comb (see `health::estimate_step_pooled`).
+    let mut pair_diffs = Vec::new();
     for level in levels {
         for p in level.chunks_exact(2) {
             let (a, b) = (&p[0].samples, &p[1].samples);
+            let mut diffs = health::DiffHistogram::new();
             for &i in &idxs {
                 let (va, vb) = (a[i as usize], b[i as usize]);
                 if va != 0 && vb != 0 && va < white && vb < white {
                     diffs.add(vb as i32 - va as i32);
                 }
             }
+            pair_diffs.push(diffs);
         }
     }
-    let gain_step = health::estimate_step(&diffs).ok_or(CalError::NoComb)?;
+    let gain_step = health::estimate_step_pooled(&pair_diffs)
+        .step()
+        .ok_or(CalError::NoComb)?;
 
     // 3. Per-level per-pixel statistics, binned for the fit.
     let nc = idxs.len();
@@ -679,7 +685,7 @@ mod tests {
     /// a scene with a wide signal span, are refused with a reason.
     #[test]
     fn refuses_levels_whose_light_did_not_change() {
-        let mut sensor = crate::synth::Sensor::iphone17_like(192, 128);
+        let mut sensor = crate::synth::Sensor::iphone17_like(256, 192);
         sensor.vignette = 0.9; // a 10x span inside each frame, as a lit room gives
         let mut rng = crate::synth::Rng::new(5);
         let levels: Vec<Vec<RawFrame>> = [1000.0, 1050.0, 1100.0, 1150.0]

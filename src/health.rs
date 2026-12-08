@@ -291,10 +291,16 @@ const COMB_EXCESS_SE: f64 = 8.0;
 /// The fundamental is the longest period whose peak reaches this share of the highest peak.
 const COMB_FUNDAMENTAL_SHARE: f64 = 0.5;
 
-/// Histogram of `|d|` for same-pixel pair differences `d = v1 - v0`, the input of
-/// [`estimate_step`]. Differences above `max_abs` are not counted.
+/// Fewest differences [`estimate_step`] tests: below it the noise floor `COMB_EXCESS_SE / sqrt(n)`
+/// would rise above `COMB_MIN_EXCESS` and a weak comb could pass unseen, so the pair is
+/// untestable instead.
+pub const COMB_MIN_DIFFS: u64 = 10_000;
+
+/// Histogram of signed same-pixel pair differences `d = v1 - v0`, the input of
+/// [`estimate_step`]. Differences with `|d| > MAX_ABS` are not counted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffHistogram {
+    /// `counts[d + MAX_ABS]`.
     pub counts: Vec<u64>,
 }
 
@@ -304,14 +310,14 @@ impl DiffHistogram {
 
     pub fn new() -> DiffHistogram {
         DiffHistogram {
-            counts: vec![0; Self::MAX_ABS + 1],
+            counts: vec![0; 2 * Self::MAX_ABS + 1],
         }
     }
 
     #[inline]
     pub fn add(&mut self, d: i32) {
-        if let Some(c) = self.counts.get_mut(d.unsigned_abs() as usize) {
-            *c += 1;
+        if d.unsigned_abs() as usize <= Self::MAX_ABS {
+            self.counts[(d + Self::MAX_ABS as i32) as usize] += 1;
         }
     }
 
@@ -330,10 +336,30 @@ impl Default for DiffHistogram {
     }
 }
 
+/// Result of [`estimate_step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepEstimate {
+    /// The comb period, DN (1.0 when there is none).
+    Step(f64),
+    /// Fewer than two distinct differences: a stuck or constant sensor.
+    Stuck,
+    /// Fewer than [`COMB_MIN_DIFFS`] differences: too few to test.
+    TooFew,
+}
+
+impl StepEstimate {
+    pub fn step(self) -> Option<f64> {
+        match self {
+            StepEstimate::Step(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// Spacing of the digital-gain comb, from the pair-difference histogram: the period `P` (in
 /// `COMB_MIN_PERIOD..=COMB_MAX_PERIOD`) of the lattice the differences sit on, 1.0 when there is
-/// none, `None` with fewer than 64 differences or fewer than two distinct `|d|` (a stuck or
-/// empty sensor).
+/// none. [`StepEstimate::Stuck`] with fewer than two distinct differences,
+/// [`StepEstimate::TooFew`] with fewer than [`COMB_MIN_DIFFS`].
 ///
 /// Why differences (changed 2026-12-08). The old estimator counted every raw code holding at
 /// least 1 % of the busiest code's count and took the median gap. On the iPhone 13 mini the red
@@ -341,44 +367,72 @@ impl Default for DiffHistogram {
 /// codes, e.g. code 2832 has 41,672 counts and 2833 has 553), but spatial smear puts more than
 /// 1 % on every code, so it reported 1. A diagonal band of that sensor also has the grid
 /// shifted, which fills a raw-code histogram further. The difference of the same pixel in two
-/// frames keeps the pixel's grid offset out (`d` sits near a multiple of `P` whatever the offset),
-/// so its histogram is translation invariant.
+/// frames keeps the pixel's grid offset out (`d` sits near a multiple of `P` whatever the
+/// offset).
 ///
-/// Method. `C(P) = mean cos(2 pi d / P)` over the differences, on a geometric grid of `P`. A smooth
+/// Method. `C(P) = |mean exp(2 pi i d / P)|` over the signed differences, on a geometric grid of
+/// `P`. The modulus does not change when every `d` shifts by the same amount (a brightness
+/// change between the two frames, or a lattice not through 0); the real part alone, or `|d|`,
+/// turned a pure offset of 4, 8 or 15 DN into a false comb (fixed 2026-12-08). A smooth
 /// difference distribution (a mixture of Gaussian-like pixel noises) has a characteristic
-/// function that falls as the frequency `1/P` rises, so `C` rises with `P` and never stands
-/// above its value at any longer period. A lattice of period `P` puts a peak in `C` at `P` (and
-/// at `P/2`, `P/3`, ... ) that stands above the running minimum of `C` over longer periods by
-/// about the share of differences on the lattice (0.28 on the iPhone, 0.94 on the synthetic
-/// sensor). The step is the longest period with a local peak of at least
+/// function whose modulus falls as the frequency `1/P` rises, so `C` rises with `P` and never
+/// stands above its value at any longer period. A lattice of period `P` puts a peak in `C` at
+/// `P` (and at `P/2`, `P/3`, ... ) that stands above the running minimum of `C` over longer
+/// periods by about the share of differences on the lattice (0.28 on the iPhone, 0.94 on the
+/// synthetic sensor). The step is the longest period with a local peak of at least
 /// `max(COMB_MIN_EXCESS, COMB_EXCESS_SE / sqrt(n), 0.5 x highest)` excess, refined by a
 /// parabola; 1.0 when no peak reaches the floor. Pure Gaussian noise of sd 1 to 30 DN in 4096
-/// samples gives an excess below 0.08.
+/// samples gives an excess below 0.08. The modulus has a positive bias of about
+/// `sqrt(pi / (4 n))` where the true value is near 0; that is far below the floor.
 ///
 /// Limits: it cannot see a period below 2 or above 64 DN, or one longer than about the noise
-/// sd of the differences (then the lattice has too few teeth inside the noise); and when read
-/// noise is far below one electron, the electron lattice itself (period = conversion gain)
-/// would show as a comb.
-pub fn estimate_step(hist: &DiffHistogram) -> Option<f64> {
-    let counts = &hist.counts;
-    let n = hist.total();
-    if n < 64 || counts.iter().filter(|&&c| c > 0).count() < 2 {
-        return None;
+/// sd of the differences (then the lattice has too few teeth inside the noise); a difference
+/// distribution made of two separated clusters (half the pixels shifted by `+a`, half by `-a`)
+/// would show a false comb at `2a / k`; and when read noise is far below one electron, the
+/// electron lattice itself (period = conversion gain) would show as a comb.
+pub fn estimate_step(hist: &DiffHistogram) -> StepEstimate {
+    estimate_step_pooled(std::slice::from_ref(hist))
+}
+
+/// [`estimate_step`] over several pairs that may each carry their own offset (calibration's
+/// levels and flicker): `C(P)` is the count-weighted mean of each histogram's modulus, so a
+/// different shift per histogram cannot cancel or fake a peak. Stuck when no histogram holds two
+/// distinct differences; too few when all of them together hold fewer than [`COMB_MIN_DIFFS`].
+pub fn estimate_step_pooled(hists: &[DiffHistogram]) -> StepEstimate {
+    let spans: Vec<(&DiffHistogram, usize, usize, u64)> = hists
+        .iter()
+        .filter_map(|h| {
+            let lo = h.counts.iter().position(|&c| c > 0)?;
+            let hi = h.counts.iter().rposition(|&c| c > 0)?;
+            Some((h, lo, hi, h.total()))
+        })
+        .collect();
+    if spans.iter().all(|&(_, lo, hi, _)| lo == hi) {
+        return StepEstimate::Stuck;
     }
-    let len = counts.iter().rposition(|&c| c > 0).map_or(0, |i| i + 1);
+    let n: u64 = spans.iter().map(|s| s.3).sum();
+    if n < COMB_MIN_DIFFS {
+        return StepEstimate::TooFew;
+    }
     let steps = ((COMB_MAX_PERIOD / COMB_MIN_PERIOD).ln() / COMB_GRID_RATIO.ln()).ceil() as usize;
     let period = |i: f64| COMB_MIN_PERIOD * COMB_GRID_RATIO.powf(i);
     let c: Vec<f64> = (0..=steps)
         .map(|i| {
-            // cos(2 pi d / P) by a rotation recurrence over d = 0, 1, ... (len <= 4097 steps).
             let w = 2.0 * std::f64::consts::PI / period(i as f64);
             let (cw, sw) = (w.cos(), w.sin());
-            let (mut re, mut im, mut acc) = (1.0f64, 0.0f64, 0.0f64);
-            for &k in &counts[..len] {
-                acc += k as f64 * re;
-                (re, im) = (re * cw - im * sw, re * sw + im * cw);
+            let mut total = 0.0;
+            for &(h, lo, hi, _) in &spans {
+                // exp(2 pi i d / P) by a rotation recurrence over d = lo, lo + 1, ... (at most
+                // 8193 steps). The modulus is the same whatever the starting phase, so start at 1.
+                let (mut re, mut im, mut sr, mut si) = (1.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for &k in &h.counts[lo..=hi] {
+                    sr += k as f64 * re;
+                    si += k as f64 * im;
+                    (re, im) = (re * cw - im * sw, re * sw + im * cw);
+                }
+                total += sr.hypot(si);
             }
-            acc / n as f64
+            total / n as f64
         })
         .collect();
     // Excess of each value over the lowest value at any longer period.
@@ -391,15 +445,17 @@ pub fn estimate_step(hist: &DiffHistogram) -> Option<f64> {
     let floor = COMB_MIN_EXCESS.max(COMB_EXCESS_SE / (n as f64).sqrt());
     let top = excess.iter().copied().fold(0.0, f64::max);
     if top < floor {
-        return Some(1.0);
+        return StepEstimate::Step(1.0);
     }
     let cut = floor.max(COMB_FUNDAMENTAL_SHARE * top);
     let last = c.len() - 1;
-    let i = (0..=last).rev().find(|&i| {
+    let Some(i) = (0..=last).rev().find(|&i| {
         excess[i] >= cut
             && (i == 0 || excess[i] >= excess[i - 1])
             && (i == last || excess[i] >= excess[i + 1])
-    })?;
+    }) else {
+        return StepEstimate::Step(1.0);
+    };
     let off = if i > 0 && i < last {
         let (y0, y1, y2) = (c[i - 1], c[i], c[i + 1]);
         let den = y0 - 2.0 * y1 + y2;
@@ -411,7 +467,7 @@ pub fn estimate_step(hist: &DiffHistogram) -> Option<f64> {
     } else {
         0.0
     };
-    Some(period(i as f64 + off))
+    StepEstimate::Step(period(i as f64 + off))
 }
 
 /// How the photon-transfer slope of a block was measured.
@@ -540,7 +596,9 @@ pub enum HealthEvent {
     /// The digital-gain comb of a pair's differences changed (or vanished, e.g. under a
     /// dither). Checked per frame pair: one block's 4096 differences are too few to measure a
     /// partial comb reliably (iPhone 13 mini, 1200 sampled blocks: the peak fell to 0.13
-    /// against a floor of 0.125, and some blocks reported twice the step).
+    /// against a floor of 0.125, and some blocks reported twice the step). `measured_step` is
+    /// `None` for a stuck pair (fewer than two distinct differences) or after more than 8 pairs
+    /// in a row with too few differences to test.
     Comb {
         frame: u64,
         measured_step: Option<f64>,
@@ -742,53 +800,121 @@ mod tests {
         h
     }
 
-    /// Regression (iPhone 13 mini review, 2026-12-08): the red codes sit on a grid about
-    /// 14.27 DN apart, `(16383 - 2112) / 1000`, but smear fills every raw code above 1 % of
-    /// the peak, so the old raw-code estimator reported a step of 1. The pair-difference
-    /// histogram of one real pair (fixture: `testdata/iphone13mini-red-pairdiff.txt`, 589,824
-    /// red pixels) must give the grid.
-    #[test]
-    fn comb_step_on_iphone_13_mini_pair_differences() {
+    fn fixture() -> DiffHistogram {
         let mut h = DiffHistogram::new();
         for line in include_str!("../testdata/iphone13mini-red-pairdiff.txt").lines() {
             if line.starts_with('#') || line.is_empty() {
                 continue;
             }
-            let mut it = line.split(' ').map(|t| t.parse::<u64>().unwrap());
+            let mut it = line.split(' ').map(|t| t.parse::<i64>().unwrap());
             let (d, c) = (it.next().unwrap(), it.next().unwrap());
-            h.counts[d as usize] = c;
+            h.counts[(d + DiffHistogram::MAX_ABS as i64) as usize] = c as u64;
         }
+        h
+    }
+
+    /// Regression (iPhone 13 mini review, 2026-12-08): the red codes sit on a grid about
+    /// 14.27 DN apart, `(16383 - 2112) / 1000`, but smear fills every raw code above 1 % of
+    /// the peak, so the old raw-code estimator reported a step of 1. The pair-difference
+    /// histogram of one real pair (fixture: `testdata/iphone13mini-red-pairdiff.txt`, 589,824
+    /// red pixels) must give the grid, also with every difference shifted.
+    #[test]
+    fn comb_step_on_iphone_13_mini_pair_differences() {
+        let h = fixture();
         assert_eq!(h.total(), 589_824);
-        let step = estimate_step(&h).unwrap();
+        let step = estimate_step(&h).step().unwrap();
         assert!((step / 14.271 - 1.0).abs() < 0.01, "step {step}");
+        for shift in [-15i64, 4, 7, 8, 15, 100] {
+            let mut s = DiffHistogram::new();
+            for (i, &c) in h.counts.iter().enumerate() {
+                let j = i as i64 + shift;
+                if (0..s.counts.len() as i64).contains(&j) {
+                    s.counts[j as usize] += c;
+                }
+            }
+            let st = estimate_step(&s).step().unwrap();
+            assert!((st / 14.271 - 1.0).abs() < 0.01, "shift {shift}: {st}");
+        }
     }
 
     /// No lattice: Gaussian differences (a step-1 sensor such as the moto g, whose pair
-    /// differences span about 21 codes, up to a wide lit one) give 1. A lattice of any period in
-    /// range, with the noise wider than the period, gives that period. A stuck pixel set gives
-    /// `None`.
+    /// differences span about 21 codes, up to a wide lit one) give 1, also when every
+    /// difference carries the same offset (a brightness change between the two frames). A
+    /// lattice of any period in range, with the noise wider than the period, gives that period,
+    /// with or without an offset. A stuck pixel set gives `Stuck`, too few differences `TooFew`.
     #[test]
     fn comb_step_estimator() {
         let mut rng = crate::synth::Rng::new(0xC0B);
+        let n = COMB_MIN_DIFFS as usize;
         for sd in [0.7, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 120.0] {
-            for _ in 0..20 {
-                let h = diff_hist((0..4096).map(|_| (sd * rng.normal()).round() as i32));
-                assert_eq!(estimate_step(&h), Some(1.0), "sd {sd}");
+            for offset in [0.0, 4.0, 8.0, 15.0, -6.5] {
+                for _ in 0..5 {
+                    let h = diff_hist((0..n).map(|_| (offset + sd * rng.normal()).round() as i32));
+                    assert_eq!(
+                        estimate_step(&h),
+                        StepEstimate::Step(1.0),
+                        "sd {sd} offset {offset}"
+                    );
+                }
             }
         }
-        for p in [2.0, 3.0, 4.0, 7.5, 14.3, 20.0, 40.0] {
-            // Pixels on a lattice with a per-pixel offset, as values `round(p k + offset)`.
-            let h = diff_hist((0..4096).map(|_| {
-                let off = rng.uniform() * p;
-                let k0 = (60.0 / p * rng.normal()).round();
-                let k1 = (60.0 / p * rng.normal()).round();
-                ((p * k1 + off).round() - (p * k0 + off).round()) as i32
-            }));
-            let est = estimate_step(&h).unwrap();
-            assert!((est / p - 1.0).abs() < 0.01, "period {p}: {est}");
+        for p in [2.0, 3.0, 4.0, 7.5, 14.27, 20.0, 40.0] {
+            for offset in [0.0, 4.0, 8.0, 15.0] {
+                // Pixels on a lattice with a per-pixel offset, as values `round(p k + off)`, plus
+                // the same shift of every difference.
+                let h = diff_hist((0..n).map(|_| {
+                    let off = rng.uniform() * p;
+                    let k0 = (60.0 / p * rng.normal()).round();
+                    let k1 = (60.0 / p * rng.normal()).round();
+                    ((p * k1 + off).round() - (p * k0 + off).round() + offset) as i32
+                }));
+                let est = estimate_step(&h).step().unwrap();
+                assert!(
+                    (est / p - 1.0).abs() < 0.01,
+                    "period {p} offset {offset}: {est}"
+                );
+            }
         }
-        assert_eq!(estimate_step(&diff_hist(vec![0; 5000])), None);
-        assert_eq!(estimate_step(&diff_hist(vec![3, -3])), None);
+        // Pooled pairs with different offsets each (calibration): a step-1 sensor still gives
+        // 1, a 14.27 grid still 14.27.
+        let pooled = |p: f64, rng: &mut crate::synth::Rng| -> Vec<DiffHistogram> {
+            [-9.0, 0.0, 4.0, 8.0, 15.0, 31.0]
+                .iter()
+                .map(|&offset| {
+                    diff_hist((0..n / 2).map(|_| {
+                        if p == 1.0 {
+                            return (offset + 3.0 * rng.normal()).round() as i32;
+                        }
+                        let off = rng.uniform() * p;
+                        let k0 = (60.0 / p * rng.normal()).round();
+                        let k1 = (60.0 / p * rng.normal()).round();
+                        ((p * k1 + off).round() - (p * k0 + off).round() + offset) as i32
+                    }))
+                })
+                .collect()
+        };
+        assert_eq!(
+            estimate_step_pooled(&pooled(1.0, &mut rng)),
+            StepEstimate::Step(1.0)
+        );
+        let est = estimate_step_pooled(&pooled(14.27, &mut rng))
+            .step()
+            .unwrap();
+        assert!((est / 14.27 - 1.0).abs() < 0.01, "pooled: {est}");
+        assert_eq!(
+            estimate_step(&diff_hist(vec![0; 20_000])),
+            StepEstimate::Stuck
+        );
+        assert_eq!(
+            estimate_step(&diff_hist(vec![7; 20_000])),
+            StepEstimate::Stuck
+        );
+        assert_eq!(estimate_step(&DiffHistogram::new()), StepEstimate::Stuck);
+        assert_eq!(estimate_step(&diff_hist(vec![3, -3])), StepEstimate::TooFew);
+        assert_eq!(
+            estimate_step(&diff_hist((0..n - 1).map(|i| (i % 9) as i32))),
+            StepEstimate::TooFew
+        );
     }
 
     #[test]
