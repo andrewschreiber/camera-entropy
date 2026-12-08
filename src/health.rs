@@ -469,7 +469,10 @@ mod tests {
                 expected: lam,
                 refused: false,
             };
-            assert!(at(refuse - 1).consistent() && !at(refuse).consistent(), "{lam}");
+            assert!(
+                at(refuse - 1).consistent() && !at(refuse).consistent(),
+                "{lam}"
+            );
         }
     }
 }

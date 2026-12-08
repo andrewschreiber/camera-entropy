@@ -175,12 +175,34 @@ pub struct BlockClaim {
     pub eps_log2: u32,
 }
 
+/// Why blocks were dropped. The four counts sum to [`Report::blocks_dropped`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drops {
+    /// A full block that failed its own health tests (90B alarms included) or had too little
+    /// entropy.
+    pub failed: u64,
+    /// Blocks that passed but were undone because a later block of the same frame pair failed.
+    /// One failure in a pair costs all the pair's earlier blocks.
+    pub rolled_back: u64,
+    /// Partial blocks discarded by a frame-level failure or a rollback.
+    pub partial: u64,
+    /// Blocks whose extraction failed (seed source error).
+    pub extract: u64,
+}
+
+impl Drops {
+    pub fn total(&self) -> u64 {
+        self.failed + self.rolled_back + self.partial + self.extract
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub frames: u64,
     pub pairs: u64,
     pub blocks_passed: u64,
     pub blocks_dropped: u64,
+    pub drops: Drops,
     /// Health-test failures (frame and block level) in this session, 90B alarms included.
     pub failures: u64,
     /// Blocks with an SP 800-90B (repetition count or adaptive proportion) alarm.
@@ -309,7 +331,7 @@ pub struct Generator<S: SeedSource> {
     halted: bool,
     frames: u64,
     pairs: u64,
-    blocks_dropped: u64,
+    drops: Drops,
     failures: u64,
     /// Failures that cost grade 0 by themselves: every failure except a 90B-only block, and
     /// every halt.
@@ -434,7 +456,7 @@ impl<S: SeedSource> Generator<S> {
             halted: false,
             frames: 0,
             pairs: 0,
-            blocks_dropped: 0,
+            drops: Drops::default(),
             failures: 0,
             hard_failures: 0,
             tally: health::AlarmTally::default(),
@@ -508,7 +530,8 @@ impl<S: SeedSource> Generator<S> {
             frames: self.frames,
             pairs: self.pairs,
             blocks_passed: t.blocks_passed,
-            blocks_dropped: self.blocks_dropped,
+            blocks_dropped: self.drops.total(),
+            drops: self.drops,
             failures: self.failures,
             alarms_90b: self.tally.alarms,
             alarms_90b_expected: self.tally.expected,
@@ -578,7 +601,7 @@ impl<S: SeedSource> Generator<S> {
 
     fn drop_partial_block(&mut self) {
         if !self.block.symbols.is_empty() {
-            self.blocks_dropped += 1;
+            self.drops.partial += 1;
             self.block_id += 1;
         }
         self.block.reset();
@@ -598,7 +621,7 @@ impl<S: SeedSource> Generator<S> {
     fn rollback(&mut self, snap: Totals) {
         self.out[snap.out_len..].zeroize();
         self.out.truncate(snap.out_len);
-        self.blocks_dropped += self.tot.blocks_passed - snap.blocks_passed;
+        self.drops.rolled_back += self.tot.blocks_passed - snap.blocks_passed;
         self.tot = snap;
         self.drop_partial_block();
         self.est_ok = false;
@@ -953,7 +976,7 @@ impl<S: SeedSource> Generator<S> {
             // A block whose only failures are 90B alarms is dropped, but costs grade 0 only
             // through the session count; any other failure costs it outright.
             let hard = fails.len() > n_90b;
-            self.blocks_dropped += 1;
+            self.drops.failed += 1;
             self.events.extend(fails);
             self.block.reset();
             self.note_failure(hard);
@@ -967,7 +990,7 @@ impl<S: SeedSource> Generator<S> {
                 Ok(BlockOutcome::Passed)
             }
             Err(e) => {
-                self.blocks_dropped += 1;
+                self.drops.extract += 1;
                 Err(e)
             }
         }
@@ -1324,8 +1347,16 @@ mod tests {
             "{ev:?}"
         );
         let r = gen.report();
-        assert!(r.blocks_dropped > 0 && r.alarms_90b == 1 && r.failures == 1, "{r:?}");
-        assert!(r.alarms_90b_expected > 0.0 && r.alarms_90b_expected < 0.01, "{r:?}");
+        assert!(
+            r.blocks_dropped > 0 && r.alarms_90b == 1 && r.failures == 1,
+            "{r:?}"
+        );
+        assert_eq!(r.drops.failed, 1, "{r:?}");
+        assert_eq!(r.drops.total(), r.blocks_dropped, "{r:?}");
+        assert!(
+            r.alarms_90b_expected > 0.0 && r.alarms_90b_expected < 0.01,
+            "{r:?}"
+        );
         assert_eq!(r.grade, Some(Grade::Trng), "{r:?}");
 
         // The same fault, repeated: far more alarms than the cutoffs allow.
