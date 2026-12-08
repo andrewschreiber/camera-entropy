@@ -237,7 +237,7 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       per-block or per-pair bounds (`health::chi2_sum_tail` on the chi2 combination the slope
       and Fano statistics are under the model; `health::corr_tail` for the correlation), with
       the 90B rule (Chernoff, 2^-40, sticky). On real iPhone block layouts the per-block bound
-      is 6.2e-8; per pair, reuse is 5.9e-7. A halt still costs grade 0. SPEC §4 has the math.
+      is 5.4e-8; per pair, reuse is 5.9e-7. A halt still costs grade 0. SPEC §4 has the math.
     - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no hard health test failed,
       the session never halted, and the 90B count is consistent. Otherwise it is `None`.
       `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give

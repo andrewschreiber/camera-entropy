@@ -1132,12 +1132,25 @@ const MODEL_GROSS_HI: f64 = 2.0;
 ///
 /// Null distribution (for the soft tally and the gross test). Under the calibrated model a
 /// bin's variance is `v chi2_k / k`, `v = o + g S`, `k = n - 1`, for Gaussian pair differences.
-/// Shot noise adds an excess kurtosis `kappa = S g^3 / (2 v^2)` to a pair difference (at most
-/// `g^2 / (8 o)`: 0.04 on the iPhone 13 mini), which widens the variance's spread by
-/// `(2 + kappa) / 2`; it is folded in as fewer degrees of freedom, `k' = 2k / (2 + kappa)`
-/// (moment matching, not a bound). Both the fitted slope (model weights) and the pooled Fano
-/// factor are then fixed linear combinations `sum a_i (chi2_k'_i - k'_i)` of independent chi2
-/// terms, and [`health::chi2_sum_tail`] bounds their two-sided tail (Chernoff).
+/// Both the fitted slope (model weights) and the pooled Fano factor are then fixed linear
+/// combinations `sum a_i (chi2_k_i - k_i)` of independent chi2 terms, and
+/// [`health::chi2_sum_tail`] bounds their two-sided tail (Chernoff).
+///
+/// Direction of the error: fail-closed (changed 2026-12-08, review). Shot noise gives a pair
+/// difference an excess kurtosis `kappa = S g^3 / (2 v^2)` (at most `g^2 / (8 o)`: about 0.04
+/// on the iPhone 13 mini), which widens the true spread of a bin's variance by
+/// `(2 + kappa) / 2`. The Gaussian chi2 above leaves it out, so it **under**states the true
+/// tails on both sides: `p_null` is too small and the gross tail too small. Both err toward
+/// refusing (the tally refuses grade 0 earlier, the gross test turns hard earlier): this costs
+/// availability, never soundness. The first version folded `kappa` in as fewer degrees of
+/// freedom, `k' = 2k / (2 + kappa)`; a Monte Carlo of Poisson pair differences (n = 50, 1e6
+/// bins, kurtosis 0.02 to 0.74) showed that moment matching overstates the true lower tail
+/// (true 0.45 to 0.9 x the model's at the 1e-4 point), the side where variance is low and the
+/// model would over-credit, so it erred lenient there. Without it, the true tails are 1.0 to
+/// 1.65 x the model's at 1e-4 for kurtosis up to 0.09 (up to 9.7 x at 0.74). The Chernoff
+/// bound's own slack (about 10 x in `model_false_alarm_bound_holds`) absorbs that at the
+/// iPhone's kurtosis; at a far higher kurtosis the tally would refuse a good source more often
+/// than its `2^-40` design.
 fn model_checks(
     id: u64,
     pts: &[(f64, f64, f64)],
@@ -1175,8 +1188,7 @@ fn model_checks(
         .iter()
         .map(|p| {
             let v = (o + g * p.0).max(1e-9);
-            let kappa = (p.0 * g * g * g / (2.0 * v * v)).max(0.0);
-            (v, 2.0 * (p.2 - 1.0) / (2.0 + kappa))
+            (v, p.2 - 1.0)
         })
         .collect();
     // fano - 1 = sum n_i (var_i - v_i) / shot_den.
