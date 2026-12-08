@@ -3,16 +3,16 @@
 //! Pipeline: raw Bayer frames ([`RawFrame`]) → per-device [`Calibration`] (clean planes,
 //! digital-gain step, photon-transfer fit, pixel mask, assessed bound) → [`Generator`]
 //! (disjoint-pair difference symbols, live shot-noise min-entropy accounting with a safety
-//! factor, health tests with typed [`HealthEvent`]s, Toeplitz extraction with a fresh
-//! [`SeedSource`] seed per block) → bytes plus a per-block claim `(k, m, eps)` in a [`Report`].
+//! factor, health tests with typed [`HealthEvent`]s, Toeplitz extraction with one fixed public
+//! seed, [`toeplitz::fixed_seed`]) → bytes plus a per-block claim `(k, m, eps)` in a [`Report`].
 //!
 //! ```no_run
-//! use vernam_entropy::{calibrate, CalConfig, Config, Generator, OsSeed, Plane};
+//! use vernam_entropy::{calibrate, CalConfig, Config, Generator, Plane};
 //! # fn frames() -> Vec<vernam_entropy::RawFrame> { vec![] }
 //! let levels = vec![frames(), frames(), frames()]; // bursts at 3+ brightness levels
 //! let cfg = CalConfig { only_planes: Some(vec![Plane::R]), ..Default::default() };
 //! let cal = calibrate(&levels, &cfg).unwrap();
-//! let mut gen = Generator::new(cal, Config::default(), OsSeed).unwrap();
+//! let mut gen = Generator::new(cal, Config::default()).unwrap();
 //! for f in frames() {
 //!     gen.feed(f).unwrap();
 //! }
@@ -38,8 +38,5 @@ pub mod toeplitz;
 
 pub use calibration::{calibrate, CalConfig, CalError, Calibration, PixelMask};
 pub use frame::{Cfa, FrameError, Plane, RawFrame};
-pub use generator::{
-    BlockClaim, Config, ConfigError, FeedError, Generator, Grade, OsSeed, Report, SeedError,
-    SeedSource,
-};
+pub use generator::{BlockClaim, Config, ConfigError, FeedError, Generator, Grade, Report};
 pub use health::{BinStat, DuplicateKind, HealthEvent, PtcMethod};

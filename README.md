@@ -1,7 +1,7 @@
 # vernam-entropy
 
 Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4). Safe Rust
-(`unsafe_code = "forbid"`). Dependencies: `getrandom` (Toeplitz seeds) and `zeroize`.
+(`unsafe_code = "forbid"`). Dependencies: `sha2` (the fixed Toeplitz seed) and `zeroize`.
 
 ## Pipeline
 
@@ -20,7 +20,7 @@ Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4
      external assessment (`CalConfig::assessed_bound`).
 
    The calibration is stored with `to_bytes` / `from_bytes` (`VCAL1`).
-3. **`Generator::new(cal, Config, seed_source)`**, then `feed(frame)`, `read(&mut buf)`,
+3. **`Generator::new(cal, Config)`**, then `feed(frame)`, `read(&mut buf)`,
    `report()`, `drain_events()`:
    - Frames pair in arrival order (disjoint pairs).
    - Each pixel's signal is estimated from the **previous** pair, never from the pair it
@@ -29,8 +29,9 @@ Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4
      values are unclipped, its signal lower bound is usable, and its signal did not move.
    - Symbols fill blocks of 4096.
    - Each block is health-tested, credited `k`, and Toeplitz-hashed to
-     `m = ⌊k − 2·log2(1/ε)⌋` bits with a fresh seed from the `SeedSource`. `OsSeed` is
-     `getrandom`. `ε` is 2⁻⁶⁴ or 2⁻¹²⁸ (`Config::new` refuses other values).
+     `m = ⌊k − 2·log2(1/ε) − log2(1/δ) + 2⌋` bits (`k − 190` at ε = δ = 2⁻⁶⁴) with the fixed
+     public seed `toeplitz::fixed_seed`. `ε` is 2⁻⁶⁴ or 2⁻¹²⁸ (`Config::new` refuses other
+     values); δ = 2⁻⁶⁴ is the share of seeds the bound may fail for.
    - Any failure discards every block the current pair completed. A failed pair's frames
      never reach the output.
 4. **`Report`** gives the last block's claim (`n, k, m, ε`), the minimum and total `k` and `m`, the
@@ -78,8 +79,6 @@ more than 5 sd (motion).
 | Settings / clipping | geometry, CFA, levels, ISO, exposure equal to the calibration; ≤ 5 % clipped pixels |
 
 After 16 consecutive failures, the generator halts (`HealthEvent::Halted`) until `reset_halt()`.
-A seed-source error returns `FeedError::Seed`, discards the pair's output, and leaves the
-generator usable.
 
 ### Toeplitz extractor (`toeplitz.rs`, `gf2.rs`)
 
@@ -121,7 +120,7 @@ The phone throughput is not measured.
 - the health trips on duplicate, replayed (older than 16 frames), half-reused, stuck,
   dithered, constant-variance and mismatched-setting frames, and the loss of grade 0;
 - regression: frames that are 75 % dark get no more credit than their lit pixels carry;
-- regression: the generator keeps producing output after a seed-source error.
+- the fixed seed's test vector (first and last 32 bytes, SHA-256 of the 262,144-byte stream).
 
 The `synth` feature exposes the synthetic sensor (`synth::Sensor`, `synth::Rng`).
 
@@ -237,7 +236,7 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
     - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no hard health test failed,
       the session never halted, and the 90B count is consistent. Otherwise it is `None`.
       `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give
-      the count and `lambda`. A seed-source error is not a health failure. To regain grade 0,
+      the count and `lambda`. To regain grade 0,
       start a new `Generator`.
     - Mixing with a CSPRNG (grade 1) is left to the caller (`vernam-otp`). The `Grade` enum
       matches the `VPAD1` codes.
@@ -251,10 +250,16 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
     - The default is 4096 symbols (`n = 32768` bits), chosen for extractor speed. ε is 2⁻⁶⁴ by
       default, with `eps_log2 = 128` as the option; no other value is accepted.
     - The report gives the union bound over blocks.
-14. **Seed:**
-    - `n + m − 1` bits from the `SeedSource`, fresh per block, never from pad output.
-    - The extractor is strong, so the seed needs to be uniform and independent of the camera,
-      not secret.
+14. **Seed (changed 2026-12-08):**
+    - One fixed public seed, `SHA-256("Vernam Toeplitz seed v1" ‖ be64(i))` for i = 0, 1, …,
+      as little-endian words; a block uses its first `n + m − 1` bits. Before, it was fresh
+      per block from the OS CSPRNG through a `SeedSource`; the claim no longer rests on it.
+    - The bound holds over the choice of the seed (modelled as uniform and independent of the
+      camera): Chebyshev on `E_s[Δ²] ≤ 2^(m−k)/4` gives Δ ≤ ε for all but a δ = 2⁻⁶⁴ share of
+      seeds at `m = k − 190`, 62 bits below the fresh-seed `k − 128`. A session of N blocks
+      is within N·ε with the same δ (hybrid argument), so `union_eps_log2` keeps its meaning.
+    - Open: a source chosen with knowledge of the seed is not covered. SPEC §4 gives the
+      analysis for a camera attacker who sets the light; it needs outside review.
 15. **Calibration storage:** `VCAL1` little-endian binary. This format is not in the spec.
 
 ## Open issues

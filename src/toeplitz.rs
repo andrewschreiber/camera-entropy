@@ -7,8 +7,33 @@
 //! Mansour–Nisan–Tiwari 1990).
 //!
 //! Leftover hash lemma with side information (Tomamichel–Schaffner–Smith–Renner 2011): if the
-//! block has `H_min(X | E) >= k`, the output is within `eps = 2^-(k - m)/2` of uniform, so
-//! `m = floor(k - 2 log2(1/eps))` ([`output_len`]).
+//! block has `H_min(X | E) >= k`, the output is within `2^-(k - m)/2` of uniform **on average
+//! over a uniform seed**.
+//!
+//! # A fixed public seed (changed 2026-12-08)
+//! The seed is no longer drawn per block from the OS CSPRNG: it is one fixed public string,
+//! [`fixed_seed`] (SHA-256 in counter mode over [`SEED_LABEL`]), so the claim does not rest
+//! on the OS CSPRNG. For one fixed seed the lemma says nothing by itself, so the claim is
+//! stated over the choice of the seed, which is modelled as uniform and independent of the
+//! camera (SHA-256 of a string fixed before any frame):
+//! - For 2-universal hashing, `Delta_s <= (1/2) sqrt(2^m Col(h_s(X)) - 1)` and
+//!   `E_s[Col(h_s(X))] <= 2^-H_2(X) + 2^-m`, so `E_s[Delta_s^2] <= 2^(m - k) / 4` (`H_2 >=
+//!   H_min`; with classical side information, average-case `H_min(X | E)`).
+//! - Chebyshev on `Delta_s^2`: `P_s[Delta_s > eps] <= 2^(m - k - 2) / eps^2`. With
+//!   `eps = 2^-eps_log2` and that chance at most `delta = 2^-SEED_DELTA_LOG2`,
+//!   `m = floor(k - 2 eps_log2 - SEED_DELTA_LOG2 + 2)` ([`output_len`]): 190 bits below `k` at
+//!   `eps = delta = 2^-64`, 62 more than the 128 of a fresh seed. (Markov on `Delta_s` would
+//!   cost `2 log2(1/delta)`, 128 more.)
+//! - A session reuses the seed for `N` blocks. With `Delta_i` the distance of block `i` given
+//!   the earlier blocks' inputs (each block has `H_min >= k_i` given them), the hybrid argument
+//!   gives `Delta_total(s) <= sum_i Delta_i(s)`, so `E_s[Delta_total^2] <= N sum_i E_s[Delta_i^2]
+//!   <= N^2 2^(m - k - 2)` and `P_s[Delta_total > N eps] <= delta`: the session is within
+//!   `N 2^-eps_log2` of uniform (the report's `union_eps_log2`) except for a `delta` share of
+//!   seeds.
+//! - **The source must not depend on the seed.** A seed known in advance lets an attacker who
+//!   shapes the source aim at it: for any fixed linear map there are `k`-sources (flat on a coset
+//!   of a subspace inside its kernel) whose output is constant. SPEC-v0 §4 discusses what a
+//!   camera attacker can and cannot shape; it is an open question for outside review.
 //!
 //! # Fast path
 //! [`extract`] cuts the matrix into square Hankel blocks of `min(n, m)` bits and multiplies each
@@ -17,17 +42,59 @@
 //! `O(n * m)` of the plain matrix product. The tests check it against two references:
 //! word-parallel shift–XOR and a bit-by-bit product.
 
+use sha2::{Digest, Sha256};
+
 use crate::gf2;
 
-/// Output length for a block with min-entropy `k_bits` at `eps = 2^-eps_log2`:
-/// `m = floor(k - 2 * eps_log2)`, or 0 when that is not positive.
+/// `-log2` of the share of seeds for which the per-block bound may fail (`delta`, see the module
+/// docs).
+pub const SEED_DELTA_LOG2: u32 = 64;
+
+/// The ASCII string the fixed seed is derived from.
+pub const SEED_LABEL: &[u8] = b"Vernam Toeplitz seed v1";
+
+/// Largest extractor input, bits (`block_symbols * symbol_bits`): the fixed seed is defined
+/// for any length, and [`crate::Generator`] refuses a larger block. At this input the seed is
+/// `2^21 - 2` bits (`n + m - 1` with `m < n`).
+pub const MAX_INPUT_BITS: usize = 1 << 20;
+
+/// Bits a block gives up for the claim: `2 eps_log2 + SEED_DELTA_LOG2 - 2` (190 at the default
+/// `eps_log2` = 64, 318 at 128).
+pub fn overhead_bits(eps_log2: u32) -> f64 {
+    2.0 * eps_log2 as f64 + SEED_DELTA_LOG2 as f64 - 2.0
+}
+
+/// Output length for a block with min-entropy `k_bits` at `eps = 2^-eps_log2` (per seed, but
+/// for a `2^-SEED_DELTA_LOG2` share of seeds): `m = floor(k - overhead_bits(eps_log2))`, or 0
+/// when that is not positive.
 pub fn output_len(k_bits: f64, eps_log2: u32) -> usize {
-    let m = (k_bits - 2.0 * eps_log2 as f64).floor();
+    let m = (k_bits - overhead_bits(eps_log2)).floor();
     if m.is_finite() && m >= 1.0 {
         m as usize
     } else {
         0
     }
+}
+
+/// The first `bits` bits of the fixed public seed, as little-endian 64-bit words: the bytes
+/// `SHA-256(SEED_LABEL || be64(0)) || SHA-256(SEED_LABEL || be64(1)) || ...`, bit `i` being bit
+/// `i % 8` of byte `i / 8`. Every length is a prefix of one stream, so blocks of any size use
+/// the same seed.
+pub fn fixed_seed(bits: usize) -> Vec<u64> {
+    let nbytes = words(bits) * 8;
+    let mut bytes = Vec::with_capacity(nbytes.div_ceil(32) * 32);
+    let mut ctr = 0u64;
+    while bytes.len() < nbytes {
+        let mut h = Sha256::new();
+        h.update(SEED_LABEL);
+        h.update(ctr.to_be_bytes());
+        bytes.extend_from_slice(&h.finalize());
+        ctr += 1;
+    }
+    bytes[..nbytes]
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        .collect()
 }
 
 /// Seed bits needed for an `n`-bit input and `m`-bit output.
@@ -195,9 +262,34 @@ mod tests {
 
     #[test]
     fn output_len_formula() {
-        assert_eq!(output_len(1000.0, 64), 872);
-        assert_eq!(output_len(1000.0, 128), 744);
-        assert_eq!(output_len(100.0, 64), 0);
+        assert_eq!(output_len(1000.0, 64), 810);
+        assert_eq!(output_len(1000.0, 128), 682);
+        assert_eq!(output_len(190.5, 64), 0);
+        assert_eq!(output_len(191.0, 64), 1);
+    }
+
+    /// Test vector for the fixed seed at its largest length (`2^21` bits, 262,144 bytes),
+    /// computed independently with Python `hashlib`.
+    #[test]
+    fn fixed_seed_vector() {
+        let seed = fixed_seed(2 * MAX_INPUT_BITS);
+        let bytes: Vec<u8> = seed.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(bytes.len(), 262_144);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(
+            hex(&bytes[..32]),
+            "4814b1e97ce878b412c264bf2fe1b8cddfc9f13c7091692d77a34a73257138e8"
+        );
+        assert_eq!(
+            hex(&bytes[bytes.len() - 32..]),
+            "078f84d7a60289b4d7da17ce019445ad520a38fb3ddb71fb3fc97d9582d69b97"
+        );
+        assert_eq!(
+            hex(&Sha256::digest(&bytes)),
+            "bf7418723b83a6afd7488da7c50f997a4d83582b24bc5faaf3460be52567acd3"
+        );
+        // Shorter seeds are prefixes.
+        assert_eq!(fixed_seed(100), seed[..2].to_vec());
     }
 
     /// Throughput benchmark (best of 5 trials, since a shared box is noisy). Run:

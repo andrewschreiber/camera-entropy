@@ -191,17 +191,3 @@ pub(crate) fn fixture() -> (Sensor, crate::Calibration) {
     let cal = crate::calibrate(&levels, &crate::CalConfig::default()).expect("calibration");
     (sensor, cal)
 }
-
-/// Deterministic seed source for tests.
-#[cfg(test)]
-pub(crate) struct TestSeed(pub Rng);
-
-#[cfg(test)]
-impl crate::SeedSource for TestSeed {
-    fn fill(&mut self, buf: &mut [u8]) -> Result<(), crate::SeedError> {
-        for b in buf.iter_mut() {
-            *b = self.0.next_u64() as u8;
-        }
-        Ok(())
-    }
-}

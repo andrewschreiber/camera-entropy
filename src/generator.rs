@@ -7,8 +7,8 @@
 //! move yields one symbol `round((v1 - v0) / step) mod 2^B`. Symbols fill blocks of
 //! `block_symbols`. Each block is health-tested, credited `k = safety * sum(h_symbol) - leak` bits
 //! of min-entropy from the live shot-noise model (capped by the calibration's assessed bound), and
-//! hashed by a Toeplitz matrix with a fresh seed from the [`SeedSource`] to
-//! `m = k - 2 log2(1/eps)` bits. Any failure raises a [`HealthEvent`] and discards the whole
+//! hashed by a Toeplitz matrix with the fixed public seed ([`toeplitz::fixed_seed`]) to
+//! `m = k - 2 log2(1/eps) - log2(1/delta) + 2` bits ([`toeplitz::output_len`]). Any failure raises a [`HealthEvent`] and discards the whole
 //! pair's output; a failed pair's frames never contribute to a passing block.
 
 use std::collections::{HashMap, HashSet};
@@ -20,24 +20,6 @@ use crate::frame::RawFrame;
 use crate::health::{self, BinStat, DuplicateKind, HealthEvent, PtcMethod};
 use crate::model;
 use crate::toeplitz;
-
-/// Source of Toeplitz seeds. Must be independent of the camera; never the pad output.
-pub trait SeedSource {
-    fn fill(&mut self, buf: &mut [u8]) -> Result<(), SeedError>;
-}
-
-/// The operating system CSPRNG (`getrandom`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OsSeed;
-
-impl SeedSource for OsSeed {
-    fn fill(&mut self, buf: &mut [u8]) -> Result<(), SeedError> {
-        getrandom::fill(buf).map_err(|_| SeedError)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeedError;
 
 /// Pad entropy grade, as stored in the `VPAD1` header (`entropy_grade`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +131,6 @@ pub enum FeedError {
     /// Too many consecutive health failures; call [`Generator::reset_halt`] after fixing the
     /// capture (e.g. re-run calibration).
     Halted,
-    /// The seed source failed. The pair's output is discarded; feeding may continue.
-    Seed(SeedError),
 }
 
 impl std::fmt::Display for FeedError {
@@ -186,7 +166,8 @@ pub struct Drops {
     pub rolled_back: u64,
     /// Partial blocks discarded by a frame-level failure or a rollback.
     pub partial: u64,
-    /// Blocks whose extraction failed (seed source error).
+    /// Blocks whose extraction failed. Always 0 since the seed became fixed (2026-12-08); kept
+    /// so the four counts keep their meaning in stored reports and the FFI.
     pub extract: u64,
 }
 
@@ -314,10 +295,11 @@ fn variance_ratio_bounds(k: f64, z: f64) -> (f64, f64) {
     ((m - s).max(0.0).powi(3), (m + s).powi(3))
 }
 
-pub struct Generator<S: SeedSource> {
+pub struct Generator {
     cal: Calibration,
     cfg: Config,
-    seed: S,
+    /// The fixed public Toeplitz seed, long enough for this block size (`toeplitz::fixed_seed`).
+    seed: Vec<u64>,
     clean_idx: Vec<u32>,
     /// Start offsets into `clean_idx` of the row bands for the reuse check.
     bands: Vec<usize>,
@@ -367,13 +349,18 @@ enum BlockOutcome {
     Failed,
 }
 
-impl<S: SeedSource> Generator<S> {
-    pub fn new(cal: Calibration, cfg: Config, seed: S) -> Result<Self, ConfigError> {
+impl Generator {
+    pub fn new(cal: Calibration, cfg: Config) -> Result<Self, ConfigError> {
         if !(2..=16).contains(&cfg.symbol_bits) {
             return Err(ConfigError::Invalid("symbol_bits must be 2..=16"));
         }
         if cfg.block_symbols < health::APT_WINDOW {
             return Err(ConfigError::Invalid("block_symbols below the APT window"));
+        }
+        if cfg.block_symbols.saturating_mul(cfg.symbol_bits as usize) > toeplitz::MAX_INPUT_BITS {
+            return Err(ConfigError::Invalid(
+                "block_symbols * symbol_bits above toeplitz::MAX_INPUT_BITS",
+            ));
         }
         if cfg.eps_log2 != 64 && cfg.eps_log2 != 128 {
             return Err(ConfigError::Invalid("eps_log2 must be 64 or 128"));
@@ -486,8 +473,9 @@ impl<S: SeedSource> Generator<S> {
             reuse_tally: health::AlarmTally::default(),
             diffs: health::DiffHistogram::new(),
             cal,
+            // m < n always (k <= n), so n + m - 1 <= 2n - 2 bits.
+            seed: toeplitz::fixed_seed(2 * n_bits),
             cfg,
-            seed,
         })
     }
 
@@ -514,7 +502,7 @@ impl<S: SeedSource> Generator<S> {
             None => self.pending = Some(frame),
             Some(first) => {
                 self.pairs += 1;
-                self.process_pair(&first, &frame, fno)?;
+                self.process_pair(&first, &frame, fno);
             }
         }
         Ok(self.out.len().saturating_sub(before))
@@ -673,7 +661,7 @@ impl<S: SeedSource> Generator<S> {
         self.has_prev = true;
     }
 
-    fn process_pair(&mut self, a: &RawFrame, b: &RawFrame, fno: u64) -> Result<(), FeedError> {
+    fn process_pair(&mut self, a: &RawFrame, b: &RawFrame, fno: u64) {
         let (black, white) = (self.cal.black_level as i32, self.cal.white_level);
         let range2 = self.bin_table.len() as i32 - 1;
         let (sa, sb) = (&a.samples, &b.samples);
@@ -722,13 +710,13 @@ impl<S: SeedSource> Generator<S> {
                 frame: fno,
                 fraction: clipped as f64 / total,
             });
-            return Ok(());
+            return;
         }
         let fraction = same as f64 / usable.max(1) as f64;
         if fraction > self.cfg.near_duplicate_fraction {
             let kind = DuplicateKind::NearIdentical { fraction };
             self.frame_failure(HealthEvent::DuplicateFrame { frame: fno, kind });
-            return Ok(());
+            return;
         }
         // Frame reuse, per row band: soft above max(reuse_min_corr, 6 / sqrt(n)), gross (hard)
         // at |r| >= REUSE_GROSS_CORR when independent frames give so large an |r| with chance
@@ -757,7 +745,7 @@ impl<S: SeedSource> Generator<S> {
         if let Some((band, corr, gross)) = worst {
             let kind = DuplicateKind::Correlated { band, corr, gross };
             self.frame_failure_tier(HealthEvent::DuplicateFrame { frame: fno, kind }, gross);
-            return Ok(());
+            return;
         }
         let moved_frac = moved as f64 / checked.max(1) as f64;
         if moved_frac > self.cfg.max_motion_fraction {
@@ -765,7 +753,7 @@ impl<S: SeedSource> Generator<S> {
                 frame: fno,
                 fraction: moved_frac,
             });
-            return Ok(());
+            return;
         }
         // Digital-gain comb of the pair's differences (all usable pixels): a step that moved
         // either way from the calibrated one fails. A coarser step than calibrated means the
@@ -779,20 +767,19 @@ impl<S: SeedSource> Generator<S> {
                 measured_step: est,
                 expected_step: step,
             });
-            return Ok(());
+            return;
         }
         if !self.est_ok {
             // No independent signal estimate yet: this pair only primes it.
             self.store_prev(a, b);
             self.est_ok = true;
-            return Ok(());
+            return;
         }
 
         let snap = Totals {
             out_len: self.out.len(),
             ..self.tot.clone()
         };
-        let mut result = Ok(());
         let mut failed = false;
         for j in 0..self.clean_idx.len() {
             let i = self.clean_idx[j] as usize;
@@ -824,17 +811,9 @@ impl<S: SeedSource> Generator<S> {
             acc.sum_d += d as i64;
             acc.sum_d2 += (d as i64 * d as i64) as u64;
             if blk.symbols.len() == self.cfg.block_symbols {
-                match self.finish_block() {
-                    Ok(BlockOutcome::Passed) => {}
-                    Ok(BlockOutcome::Failed) => {
-                        failed = true;
-                        break;
-                    }
-                    Err(e) => {
-                        failed = true;
-                        result = Err(e);
-                        break;
-                    }
+                if let BlockOutcome::Failed = self.finish_block() {
+                    failed = true;
+                    break;
                 }
             }
         }
@@ -842,7 +821,6 @@ impl<S: SeedSource> Generator<S> {
             self.rollback(snap);
         }
         self.store_prev(a, b);
-        result
     }
 
     /// Model `h` of bin `bin` at gain `g_cal * gi / 64`.
@@ -854,7 +832,7 @@ impl<S: SeedSource> Generator<S> {
         })
     }
 
-    fn finish_block(&mut self) -> Result<BlockOutcome, FeedError> {
+    fn finish_block(&mut self) -> BlockOutcome {
         let id = self.block_id;
         self.block_id += 1;
         let (g, o) = (self.cal.ptc_slope, self.cal.ptc_intercept);
@@ -964,7 +942,7 @@ impl<S: SeedSource> Generator<S> {
         let k = self.cfg.safety * k_raw - self.leak_bits;
         let m = toeplitz::output_len(k, self.cfg.eps_log2);
         if fails.is_empty() && m == 0 {
-            let needed = 2.0 * self.cfg.eps_log2 as f64;
+            let needed = toeplitz::overhead_bits(self.cfg.eps_log2);
             fails.push(HealthEvent::InsufficientEntropy {
                 block: id,
                 k,
@@ -988,32 +966,17 @@ impl<S: SeedSource> Generator<S> {
             self.events.extend(fails);
             self.block.reset();
             self.note_failure(hard);
-            return Ok(BlockOutcome::Failed);
+            return BlockOutcome::Failed;
         }
-        let r = self.extract_block(id, k, m);
+        self.extract_block(id, k, m);
         self.block.reset();
-        match r {
-            Ok(()) => {
-                self.consecutive_failures = 0;
-                Ok(BlockOutcome::Passed)
-            }
-            Err(e) => {
-                self.drops.extract += 1;
-                Err(e)
-            }
-        }
+        self.consecutive_failures = 0;
+        BlockOutcome::Passed
     }
 
-    fn extract_block(&mut self, id: u64, k: f64, m: usize) -> Result<(), FeedError> {
+    fn extract_block(&mut self, id: u64, k: f64, m: usize) {
         let bits = self.cfg.symbol_bits as usize;
         let n = self.block.symbols.len() * bits;
-        let sw = toeplitz::seed_bits(n, m).div_ceil(64);
-        let mut seed_bytes = vec![0u8; sw * 8];
-        self.seed.fill(&mut seed_bytes).map_err(FeedError::Seed)?;
-        let seed: Vec<u64> = seed_bytes
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-            .collect();
         let mut x = vec![0u64; n.div_ceil(64) + 1];
         for (i, &s) in self.block.symbols.iter().enumerate() {
             let (w, off) = (i * bits / 64, i * bits % 64);
@@ -1022,7 +985,7 @@ impl<S: SeedSource> Generator<S> {
                 x[w + 1] |= (s as u64) >> (64 - off);
             }
         }
-        let mut y = toeplitz::extract(&seed, &x, n, m);
+        let mut y = toeplitz::extract(&self.seed, &x, n, m);
         let t = &mut self.tot;
         for (wi, &word) in y.iter().enumerate() {
             let nb = (m - 64 * wi).min(64) as u32;
@@ -1051,11 +1014,10 @@ impl<S: SeedSource> Generator<S> {
         t.total_m += m as u64;
         x.zeroize();
         y.zeroize();
-        Ok(())
     }
 }
 
-impl<S: SeedSource> Drop for Generator<S> {
+impl Drop for Generator {
     fn drop(&mut self) {
         self.out.zeroize();
         self.tot.bit_acc.zeroize();
@@ -1302,19 +1264,19 @@ fn pearson(s: &[f64; 6]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::{fixture, Noise, Rng, TestSeed};
+    use crate::synth::{fixture, Noise, Rng};
 
     fn has(events: &[HealthEvent], pred: impl Fn(&HealthEvent) -> bool) -> bool {
         events.iter().any(pred)
     }
 
     /// End to end on Poisson + Gaussian frames: every block passes, the claim follows
-    /// m = floor(k - 2 * 64), the bytes match the claim, and the grade is 0.
+    /// m = floor(k - 190) (eps = delta = 2^-64), the bytes match the claim, and the grade is 0.
     #[test]
     fn end_to_end_on_physical_frames() {
         let (mut sensor, cal) = fixture();
         sensor.vignette = 0.8; // a 5x signal span: the slope is fitted, not anchored
-        let mut gen = Generator::new(cal, Config::default(), TestSeed(Rng::new(1))).unwrap();
+        let mut gen = Generator::new(cal, Config::default()).unwrap();
         let mut rng = Rng::new(42);
         for _ in 0..10 {
             gen.feed(sensor.frame(1000.0, &mut rng)).unwrap();
@@ -1325,7 +1287,7 @@ mod tests {
         assert!(r.blocks_passed >= 4 && r.blocks_dropped == 0, "{r:?}");
         let last = r.last.unwrap();
         assert_eq!(last.n, 4096 * 8);
-        assert_eq!(last.m, (last.k - 128.0).floor() as usize);
+        assert_eq!(last.m, toeplitz::output_len(last.k, 64));
         // Shot-noise model at 200..1000 DN gives 3.4..4.4 bits; credited at half, at the signal
         // lower bound, less the 17-bit leak deduction.
         let per_symbol = last.k / 4096.0;
@@ -1353,8 +1315,7 @@ mod tests {
         let red = sensor.cfa.phase_of(crate::frame::Plane::R);
         let (w, h) = (sensor.width as usize, sensor.height as usize);
         let lit = |x: usize| (x / 2) % 4 == 0;
-        let mut gen =
-            Generator::new(cal.clone(), Config::default(), TestSeed(Rng::new(3))).unwrap();
+        let mut gen = Generator::new(cal.clone(), Config::default()).unwrap();
         let mut rng = Rng::new(9);
         for _ in 0..40 {
             let dark = sensor.frame(0.0, &mut rng);
@@ -1385,8 +1346,7 @@ mod tests {
     #[test]
     fn health_tests_trip_on_bad_input() {
         let (sensor, cal) = fixture();
-        let new_gen =
-            || Generator::new(cal.clone(), Config::default(), TestSeed(Rng::new(2))).unwrap();
+        let new_gen = || Generator::new(cal.clone(), Config::default()).unwrap();
         let mut rng = Rng::new(7);
 
         // Duplicated frame.
@@ -1549,7 +1509,7 @@ mod tests {
     #[test]
     fn a_90b_alarm_drops_its_block_and_only_the_count_costs_grade_zero() {
         let (sensor, cal) = fixture();
-        let mut gen = Generator::new(cal, Config::default(), TestSeed(Rng::new(4))).unwrap();
+        let mut gen = Generator::new(cal, Config::default()).unwrap();
         let mut rng = Rng::new(21);
         let (w, h) = (sensor.width as usize, sensor.height as usize);
         let red = sensor.cfa.phase_of(crate::frame::Plane::R);
@@ -1557,7 +1517,7 @@ mod tests {
         let x0 = w / 2 + (red % 2 + w / 2) % 2;
         // A pair whose second frame repeats the first on 24 consecutive red pixels: a run of
         // equal symbols, nothing else out of line.
-        let mut alarm_pair = |gen: &mut Generator<TestSeed>| {
+        let mut alarm_pair = |gen: &mut Generator| {
             let a = sensor.frame(1000.0, &mut rng);
             let mut b = sensor.frame(1000.0, &mut rng);
             for k in 0..24 {
@@ -1567,7 +1527,7 @@ mod tests {
             gen.feed(a).unwrap();
             gen.feed(b).unwrap();
         };
-        let clean = |gen: &mut Generator<TestSeed>, rng: &mut Rng| {
+        let clean = |gen: &mut Generator, rng: &mut Rng| {
             for _ in 0..4 {
                 gen.feed(sensor.frame(1000.0, rng)).unwrap();
             }
@@ -1639,7 +1599,7 @@ mod tests {
         };
         let (mut sensor, cal) = calibrate_at(1.0);
         assert_eq!(cal.gain_step, 1.0);
-        let mut g = Generator::new(cal, Config::default(), TestSeed(Rng::new(8))).unwrap();
+        let mut g = Generator::new(cal, Config::default()).unwrap();
         let mut rng = Rng::new(81);
         for _ in 0..6 {
             g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
@@ -1654,7 +1614,7 @@ mod tests {
             cal.gain_step
         );
         sensor.step = 28.6;
-        let mut g = Generator::new(cal, Config::default(), TestSeed(Rng::new(9))).unwrap();
+        let mut g = Generator::new(cal, Config::default()).unwrap();
         for _ in 0..4 {
             g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
         }
@@ -1762,11 +1722,11 @@ mod tests {
     #[test]
     fn partial_frame_reuse_is_soft_and_counted() {
         let (sensor, cal) = fixture();
-        let mut gen = Generator::new(cal, Config::default(), TestSeed(Rng::new(6))).unwrap();
+        let mut gen = Generator::new(cal, Config::default()).unwrap();
         let mut rng = Rng::new(61);
         let w = sensor.width as usize;
         // Feed (f0, f1) then (f2, f3) where f3 copies f1 on every other column of rows 40..90.
-        let reuse_pair = |gen: &mut Generator<TestSeed>, rng: &mut Rng| {
+        let reuse_pair = |gen: &mut Generator, rng: &mut Rng| {
             let f0 = sensor.frame(1000.0, rng);
             let f1 = sensor.frame(1000.0, rng);
             let f2 = sensor.frame(1000.0, rng);
@@ -1780,7 +1740,7 @@ mod tests {
                 assert!(matches!(gen.feed(f), Ok(_) | Err(FeedError::Halted)));
             }
         };
-        let clean = |gen: &mut Generator<TestSeed>, rng: &mut Rng| {
+        let clean = |gen: &mut Generator, rng: &mut Rng| {
             for _ in 0..6 {
                 gen.feed(sensor.frame(1000.0, rng)).unwrap();
             }
@@ -1861,37 +1821,5 @@ mod tests {
         );
         // A unit normal exceeds 4 with probability 6.3e-5 (1.3 expected here).
         assert!(beyond_4 <= 6, "{beyond_4} of {blocks} beyond 4 se");
-    }
-
-    /// Regression (review): a seed-source error left the block full, so no block ever
-    /// completed again. After one failure the generator must keep producing output.
-    #[test]
-    fn recovers_after_a_seed_failure() {
-        struct FailOnce(bool, Rng);
-        impl SeedSource for FailOnce {
-            fn fill(&mut self, buf: &mut [u8]) -> Result<(), SeedError> {
-                if std::mem::take(&mut self.0) {
-                    return Err(SeedError);
-                }
-                buf.iter_mut().for_each(|b| *b = self.1.next_u64() as u8);
-                Ok(())
-            }
-        }
-        let (sensor, cal) = fixture();
-        let mut gen = Generator::new(cal, Config::default(), FailOnce(true, Rng::new(5))).unwrap();
-        let mut rng = Rng::new(11);
-        let mut seed_errors = 0;
-        for _ in 0..10 {
-            match gen.feed(sensor.frame(1000.0, &mut rng)) {
-                Err(FeedError::Seed(_)) => seed_errors += 1,
-                r => {
-                    r.unwrap();
-                }
-            }
-        }
-        let r = gen.report();
-        assert_eq!(seed_errors, 1);
-        assert!(r.blocks_passed >= 2 && r.total_m > 0, "{r:?}");
-        assert_eq!(r.failures, 0);
     }
 }
