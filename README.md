@@ -163,6 +163,12 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
    - A fitted slope fails outside `max(25 %, 6 se)`, `se` from the fit's inverse-variance
      weights. Over a few bins it scatters about 6.5 % per block (synthetic sensor), so the fixed
      25 % alone was a 3.4-sd test (changed 2026-12-07).
+   - The weights are `(n − 1) / (2 (o + g·S)²)`, the model's predicted sampling variance of each
+     bin's variance (changed 2026-12-08). With each bin's measured variance in their place, a
+     bin low by chance pulled the slope and shrank `se` at once: `(slope − g)/se` had mean −0.39
+     and sd 1.15 in `ptc_slope_z_scores_have_unit_spread`, and the iPhone 13 mini run had two
+     false `PtcSlope` failures in 337,908 blocks. The event carries the bins, `se`, the
+     tolerance, the pooled Fano factor and the anchored slope.
    - A per-bin Fano fails when it is outside the 25 % tolerance and the bin's variance ratio
      (observed / predicted) is outside the Wilson-Hilferty band at z = 7 (0.351 to 2.153 at
      n = 128). It used to standardize by the measured variance, which failed at a ratio below

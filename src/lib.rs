@@ -42,4 +42,4 @@ pub use generator::{
     BlockClaim, Config, ConfigError, FeedError, Generator, Grade, OsSeed, Report, SeedError,
     SeedSource,
 };
-pub use health::{DuplicateKind, HealthEvent, PtcMethod};
+pub use health::{BinStat, DuplicateKind, HealthEvent, PtcMethod};

@@ -17,7 +17,7 @@ use zeroize::Zeroize;
 
 use crate::calibration::Calibration;
 use crate::frame::RawFrame;
-use crate::health::{self, DuplicateKind, HealthEvent, PtcMethod};
+use crate::health::{self, BinStat, DuplicateKind, HealthEvent, PtcMethod};
 use crate::model;
 use crate::toeplitz;
 
@@ -804,6 +804,15 @@ impl<S: SeedSource> Generator<S> {
         let shot_den: f64 = pts.iter().map(|p| p.2 * g * p.0).sum();
         let read_den: f64 = pts.iter().map(|p| p.2 * o).sum();
         let mut g_measured = g;
+        let evidence = || -> Vec<BinStat> {
+            pts.iter()
+                .map(|p| BinStat {
+                    n: p.2 as u32,
+                    signal_dn: p.0,
+                    var: p.1,
+                })
+                .collect()
+        };
         if pts.is_empty() || shot_den < read_den {
             fails.push(HealthEvent::SignalTooLow {
                 block: id,
@@ -816,6 +825,7 @@ impl<S: SeedSource> Generator<S> {
                 fails.push(HealthEvent::Fano {
                     block: id,
                     factor: fano,
+                    bins: evidence(),
                 });
             }
             // ... and per bin where the bin is large enough to say: outside the tolerance, and
@@ -833,22 +843,17 @@ impl<S: SeedSource> Generator<S> {
                         block: id,
                         signal_dn: p.0,
                         factor: f,
+                        n: p.2 as u32,
+                        var: p.1,
+                        predicted: o + shot,
                     });
                 }
             }
             // Photon-transfer slope: fitted when the block spans enough signal, else anchored.
             let smin = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
             let smax = pts.iter().map(|p| p.0).fold(0.0, f64::max);
-            // Weights are the inverse sampling variances of the bin variances,
-            // `(n - 1) / (2 var^2)`, so the fit's slope standard error is `1 / sqrt(sxx)`.
             let fit = (pts.len() >= 3 && smax >= self.cfg.ptc_fit_min_span * smin)
-                .then(|| {
-                    let w: Vec<_> = pts
-                        .iter()
-                        .map(|p| (p.0, p.1, (p.2 - 1.0) / (2.0 * p.1 * p.1).max(1e-9)))
-                        .collect();
-                    model::wls(&w)
-                })
+                .then(|| ptc_fit(&pts, g, o))
                 .flatten();
             // A fitted slope over a few bins scatters by several percent (6.6 % sd on the
             // synthetic sensor), so the fixed tolerance alone was a 3.4-sd test there; widen
@@ -866,6 +871,11 @@ impl<S: SeedSource> Generator<S> {
                     measured: slope,
                     expected: g,
                     method,
+                    se,
+                    tol,
+                    fano,
+                    anchored: g * fano,
+                    bins: evidence(),
                 });
             }
         }
@@ -1074,6 +1084,28 @@ fn row_bands(clean_idx: &[u32], w: usize, min_px: usize) -> Vec<usize> {
         bands.pop();
     }
     bands
+}
+
+/// Photon-transfer fit of one block's bins `(signal, variance, n)`: `(slope, intercept, slope
+/// standard error)`.
+///
+/// The weights are the inverse sampling variances of the bin variances **under the calibrated
+/// model**, `(n - 1) / (2 (o + g S)^2)`, so the standard error `1 / sqrt(sxx)` is the slope's
+/// sd when the model holds. (Changed 2026-12-08.) The weights used to be each bin's *measured*
+/// variance, `(n - 1) / (2 var^2)`. A bin low by chance then got more weight: it pulled the
+/// slope and shrank the standard error together, so the `6 se` band narrowed exactly when the
+/// slope deviated (a simulation of the iPhone 13 mini run: sd of `(slope - g) / se` 1.11,
+/// about 2e-6 false failures per block; with model weights 1.01 and none in 1.9 M blocks).
+/// With model weights the slope is a fixed linear combination of the bin variances.
+fn ptc_fit(pts: &[(f64, f64, f64)], g: f64, o: f64) -> Option<(f64, f64, f64)> {
+    let w: Vec<_> = pts
+        .iter()
+        .map(|p| {
+            let v = (o + g * p.0).max(1e-9);
+            (p.0, p.1, (p.2 - 1.0) / (2.0 * v * v))
+        })
+        .collect();
+    model::wls(&w)
 }
 
 fn pearson(s: &[f64; 6]) -> f64 {
@@ -1372,6 +1404,48 @@ mod tests {
             clean(&mut gen, &mut rng2);
         }
         assert_eq!(gen.report().grade, None);
+    }
+
+    /// Regression (iPhone 13 mini run, 2026-12-08: two `PtcSlope` failures in 337,908 blocks,
+    /// slope / g 0.623 and 1.398). With the bins' measured variances as fit weights, a bin low
+    /// by chance pulled the slope and shrank its standard error, so `(slope - g) / se` spread
+    /// wider than a unit normal and the 6-se band failed far more often than designed. Under
+    /// the model (bin variances `v chi2_(n-1) / (n-1)` at the iPhone's gain and read noise, a
+    /// dim block's 17 bins over a 4x span with 32 to 80 symbols each), the z-score's sd must
+    /// be 1. Measured weights fail here (z mean -0.39, sd 1.15); model weights pass.
+    #[test]
+    fn ptc_slope_z_scores_have_unit_spread() {
+        let g = 17.69;
+        let o = (1.84f64 * g).powi(2) + 1.0 / 12.0;
+        let layout: Vec<(f64, usize)> = (0..17)
+            .map(|i| (60.0 * 2f64.powf(i as f64 / 8.0), 32 + 12 * (i % 5)))
+            .collect();
+        let mut rng = Rng::new(0x5107E);
+        let blocks = 20_000;
+        let (mut sum, mut sum2, mut beyond_4) = (0.0, 0.0, 0);
+        for _ in 0..blocks {
+            let pts: Vec<(f64, f64, f64)> = layout
+                .iter()
+                .map(|&(s, n)| {
+                    let k = n - 1;
+                    let chi2: f64 = (0..k).map(|_| rng.normal().powi(2)).sum();
+                    (s, (o + g * s) * chi2 / k as f64, n as f64)
+                })
+                .collect();
+            let (slope, _, se) = ptc_fit(&pts, g, o).unwrap();
+            let z = (slope - g) / se;
+            sum += z;
+            sum2 += z * z;
+            beyond_4 += (z.abs() > 4.0) as u32;
+        }
+        let mean = sum / blocks as f64;
+        let sd = (sum2 / blocks as f64 - mean * mean).sqrt();
+        assert!(
+            mean.abs() < 0.05 && (0.97..1.03).contains(&sd),
+            "z mean {mean} sd {sd}"
+        );
+        // A unit normal exceeds 4 with probability 6.3e-5 (1.3 expected here).
+        assert!(beyond_4 <= 6, "{beyond_4} of {blocks} beyond 4 se");
     }
 
     /// Regression (review): a seed-source error left the block full, so no block ever

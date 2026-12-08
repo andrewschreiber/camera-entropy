@@ -245,6 +245,17 @@ pub enum PtcMethod {
     Anchored,
 }
 
+/// One signal bin of a block, as the photon-transfer and Fano checks saw it (failure evidence).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BinStat {
+    /// Symbols in the bin.
+    pub n: u32,
+    /// Mean realized signal of the bin, DN above black.
+    pub signal_dn: f64,
+    /// Single-frame temporal variance (pair differences, mean removed, halved), DN².
+    pub var: f64,
+}
+
 /// A frame-duplicate failure.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DuplicateKind {
@@ -296,17 +307,34 @@ pub enum HealthEvent {
         measured: f64,
         expected: f64,
         method: PtcMethod,
+        /// Standard error of a fitted slope under the model (0 when anchored), DN/e⁻.
+        se: f64,
+        /// Allowed `|measured / expected - 1|`: `max(ptc_tolerance, 6 se / expected)`.
+        tol: f64,
+        /// The block's pooled Fano factor.
+        fano: f64,
+        /// The slope anchored to the calibrated intercept, `expected * fano`.
+        anchored: f64,
+        /// The bins that entered the check.
+        bins: Vec<BinStat>,
     },
     /// Shot-noise variance over the Poisson prediction, `(var - intercept) / (g * S)`.
     Fano {
         block: u64,
         factor: f64,
+        /// The bins that entered the pooled factor.
+        bins: Vec<BinStat>,
     },
     /// One well-populated signal bin's Fano factor is out of tolerance.
     BinFano {
         block: u64,
         signal_dn: f64,
         factor: f64,
+        /// Symbols in the bin.
+        n: u32,
+        /// The bin's measured variance and the model's `intercept + g * signal`, DN².
+        var: f64,
+        predicted: f64,
     },
     /// Bins too small for the Fano and photon-transfer checks carry too much of the credit.
     Untested {
