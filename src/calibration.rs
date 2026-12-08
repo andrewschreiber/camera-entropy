@@ -4,7 +4,8 @@
 //! 1. **Clean planes:** per Bayer phase, the correlation of pair differences with same-plane
 //!    neighbours (and, for green, the diagonal other-green neighbours). A spatially filtered
 //!    plane correlates (iPhone 17: blue +0.17, green +0.215); a clean one does not (red ≤ 0.008).
-//! 2. **Gain step:** the spacing of the digital-gain comb in the clean planes' raw values.
+//! 2. **Gain step:** the period of the digital-gain comb in the clean planes' pair differences
+//!    (`health::estimate_step`; 1.0 = no comb).
 //! 3. **Photon transfer:** per pixel, mean signal `S` above black and temporal variance
 //!    `sum(r^2) / 2P`, where `r` is `d` less its signal bin's mean in that pair (flicker is not
 //!    noise); binned by `S` and fitted `var = intercept + slope * S` (slope = conversion gain in
@@ -309,20 +310,21 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
         });
     }
 
-    // 2. Gain step from the clean planes' raw values.
-    let mut hist = vec![0u32; 65536];
-    for f in levels.iter().flatten() {
-        for &i in &idxs {
-            hist[f.samples[i as usize] as usize] += 1;
+    // 2. Gain step from the clean planes' pair differences (unclipped), which keep each pixel's
+    //    grid offset out (see `health::estimate_step`).
+    let mut diffs = health::DiffHistogram::new();
+    for level in levels {
+        for p in level.chunks_exact(2) {
+            let (a, b) = (&p[0].samples, &p[1].samples);
+            for &i in &idxs {
+                let (va, vb) = (a[i as usize], b[i as usize]);
+                if va != 0 && vb != 0 && va < white && vb < white {
+                    diffs.add(vb as i32 - va as i32);
+                }
+            }
         }
     }
-    let pairs: Vec<(u16, u32)> = hist
-        .iter()
-        .enumerate()
-        .filter(|(_, &c)| c > 0)
-        .map(|(v, &c)| (v as u16, c))
-        .collect();
-    let gain_step = health::estimate_step(&pairs).ok_or(CalError::NoComb)?;
+    let gain_step = health::estimate_step(&diffs).ok_or(CalError::NoComb)?;
 
     // 3. Per-level per-pixel statistics, binned for the fit.
     let nc = idxs.len();

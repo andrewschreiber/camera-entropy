@@ -71,7 +71,7 @@ more than 5 sd (motion).
 | Fano factor | `(var − intercept)/(g·S)` pooled over bins, within 1 ± 0.25; and per bin of ≥ 128 symbols, within 1 ± max(0.25, 6 sd) |
 | Coverage | bins of ≥ 32 symbols (the tested ones) carry ≥ 75 % of the credit |
 | Signal | shot-noise variance must exceed read-noise variance (lit sensor) |
-| Comb | estimated comb step within calibrated ±5 % |
+| Comb (per frame pair) | step of the pair differences' lattice (`health::estimate_step`, all usable pixels) within calibrated ±5 % |
 | Frame duplicate | exact hash match against every frame of the session, or a pair with > 90 % equal pixels |
 | Frame reuse | per row band (≥ 1024 pixels), the standardized pair difference correlates with the previous pair's by at most max(0.1, 6/√n) |
 | Scene change | ≤ 1 % of pixels moved (> 5 sd) since the previous pair |
@@ -179,8 +179,21 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
      loosen the cutoff for the bright bulk. APT runs on classes with at least 512 symbols.
    - The tests run per block, not continuously across blocks.
 7. **Comb check:**
+   - The step is the period of the lattice the same-pixel pair differences sit on (a
+     periodogram `C(P) = mean cos(2π d/P)`, P = 2..64 DN, peak above the running minimum over
+     longer periods). Calibration records it; the live check runs per frame pair. (Changed
+     2026-12-08: the old estimator took the median gap between raw codes with ≥ 1 % of the
+     peak count, per block. On the iPhone 13 mini, smear around a ~14.27 DN grid filled every
+     code and it said 1. Differences cancel each pixel's grid offset; one block's 4096
+     differences were too few for a partial grid, so the check moved to the pair.)
+   - Regression fixture: `testdata/iphone13mini-red-pairdiff.txt`, the `|d|` histogram of one
+     real red-plane pair (589,824 pixels), estimated at 14.27 ± 1 %.
+   - A measured step either side of the calibrated one by more than 5 % fails: coarser
+     over-credits when the gain is below the step, finer or none means the comb was filled.
+   - A calibration stored before this change on a gridded sensor recorded step 1 and now fails
+     every pair: recalibrate.
    - A dither added after the digital gain fills the comb, so the estimated step is 1 and the
-     block fails.
+     pair fails.
    - A dither before the gain keeps the comb. The photon-transfer and Fano checks catch it.
 8. **Frame-duplicate check:**
    - An exact 64-bit hash over the used samples, against every frame of the session (8 bytes

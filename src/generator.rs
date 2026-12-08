@@ -243,7 +243,6 @@ struct Block {
     symbols: Vec<u16>,
     /// Credit bin of each symbol.
     sym_bin: Vec<u8>,
-    raw: Vec<u16>,
     bins: Vec<BinAcc>,
 }
 
@@ -251,7 +250,6 @@ impl Block {
     fn reset(&mut self) {
         self.symbols.zeroize();
         self.sym_bin.zeroize();
-        self.raw.zeroize();
         self.bins.iter_mut().for_each(|b| *b = BinAcc::default());
     }
 }
@@ -337,6 +335,8 @@ pub struct Generator<S: SeedSource> {
     /// every halt.
     hard_failures: u64,
     tally: health::AlarmTally,
+    /// The current pair's `|v1 - v0|` histogram, for the comb check.
+    diffs: health::DiffHistogram,
 }
 
 enum BlockOutcome {
@@ -435,7 +435,6 @@ impl<S: SeedSource> Generator<S> {
             block: Block {
                 symbols: Vec::with_capacity(nb),
                 sym_bin: Vec::with_capacity(nb),
-                raw: Vec::with_capacity(2 * nb),
                 bins: vec![BinAcc::default(); model::NBINS],
             },
             block_id: 0,
@@ -460,6 +459,7 @@ impl<S: SeedSource> Generator<S> {
             failures: 0,
             hard_failures: 0,
             tally: health::AlarmTally::default(),
+            diffs: health::DiffHistogram::new(),
             cal,
             cfg,
             seed,
@@ -644,6 +644,7 @@ impl<S: SeedSource> Generator<S> {
         // Per row band: n, sum x, sum y, sum xy, sum xx, sum yy of (previous d, this d).
         let mut corr = vec![[0f64; 6]; self.bands.len()];
         let mut band = 0;
+        self.diffs.clear();
         for (j, &i) in self.clean_idx.iter().enumerate() {
             while band + 1 < self.bands.len() && j >= self.bands[band + 1] {
                 band += 1;
@@ -655,6 +656,7 @@ impl<S: SeedSource> Generator<S> {
             }
             usable += 1;
             same += (va == vb) as usize;
+            self.diffs.add(vb as i32 - va as i32);
             let (pa, pb) = (self.prev[2 * j], self.prev[2 * j + 1]);
             if !self.has_prev || clip(pa) || clip(pb) {
                 continue;
@@ -706,6 +708,20 @@ impl<S: SeedSource> Generator<S> {
             });
             return Ok(());
         }
+        // Digital-gain comb of the pair's differences (all usable pixels): a step that moved
+        // either way from the calibrated one fails. A coarser step than calibrated means the
+        // model over-credits; a finer one (or none) means something now fills the comb, such
+        // as a dither after the digital gain.
+        let est = health::estimate_step(&self.diffs);
+        let step = self.cal.gain_step;
+        if !est.is_some_and(|e| (e / step - 1.0).abs() <= self.cfg.comb_tolerance) {
+            self.frame_failure(HealthEvent::Comb {
+                frame: fno,
+                measured_step: est,
+                expected_step: step,
+            });
+            return Ok(());
+        }
         if !self.est_ok {
             // No independent signal estimate yet: this pair only primes it.
             self.store_prev(a, b);
@@ -743,8 +759,6 @@ impl<S: SeedSource> Generator<S> {
             let blk = &mut self.block;
             blk.symbols.push((q as u16) & self.sym_mask);
             blk.sym_bin.push(bin);
-            blk.raw.push(va);
-            blk.raw.push(vb);
             let acc = &mut blk.bins[bin as usize];
             acc.n += 1;
             acc.sum_s2 += s2c.max(0) as u64;
@@ -878,18 +892,6 @@ impl<S: SeedSource> Generator<S> {
                     bins: evidence(),
                 });
             }
-        }
-
-        // Digital-gain comb.
-        let hist = health::histogram(&mut self.block.raw);
-        let est = health::estimate_step(&hist);
-        let step = self.cal.gain_step;
-        if !est.is_some_and(|e| (e / step - 1.0).abs() <= self.cfg.comb_tolerance) {
-            fails.push(HealthEvent::Comb {
-                block: id,
-                measured_step: est,
-                expected_step: step,
-            });
         }
 
         // Live min-entropy: the model at each bin's lower edge, the lowest of the values at the
@@ -1268,13 +1270,42 @@ mod tests {
         );
 
         // Stuck: the second frame is the first plus one comb step everywhere (after a pair that
-        // primes the signal estimate).
+        // primes the signal estimate). The pair's differences are all 14, which the comb check
+        // refuses before any block (no lattice can be measured from one value).
         let mut g = new_gen();
         g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
         g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
         let a = sensor.frame(1000.0, &mut rng);
         let mut b = a.clone();
         b.samples.iter_mut().for_each(|v| *v += 14);
+        g.feed(a).unwrap();
+        g.feed(b).unwrap();
+        let ev = g.drain_events();
+        assert!(
+            has(&ev, |e| matches!(
+                e,
+                HealthEvent::Comb {
+                    measured_step: None,
+                    ..
+                }
+            )),
+            "{ev:?}"
+        );
+        // Mostly stuck (one pixel in 51 still live): the comb survives at 14, so the blocks
+        // run, and the symbol tests trip.
+        let mut g = new_gen();
+        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        let a = sensor.frame(1000.0, &mut rng);
+        let live = sensor.frame(1000.0, &mut rng);
+        let mut b = a.clone();
+        for (i, v) in b.samples.iter_mut().enumerate() {
+            *v = if i % 51 == 0 {
+                live.samples[i]
+            } else {
+                *v + 14
+            };
+        }
         g.feed(a).unwrap();
         g.feed(b).unwrap();
         let ev = g.drain_events();
@@ -1404,6 +1435,60 @@ mod tests {
             clean(&mut gen, &mut rng2);
         }
         assert_eq!(gen.report().grade, None);
+    }
+
+    /// Calibration records the comb the sensor has, and the live check refuses a step that
+    /// moved: a coarser comb than calibrated (the model would over-credit) fails every pair with
+    /// the measured step. A sensor with no comb (step 1, like the moto g) calibrates to 1 and
+    /// runs clean.
+    #[test]
+    fn comb_step_is_calibrated_and_checked_per_pair() {
+        let calibrate_at = |step: f64| {
+            let mut sensor = crate::synth::Sensor::iphone17_like(192, 128);
+            sensor.step = step;
+            let mut rng = Rng::new(0x57E9);
+            let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
+                .iter()
+                .map(|&s| (0..16).map(|_| sensor.frame(s, &mut rng)).collect())
+                .collect();
+            // The 96 x 64 red plane's worst of 32 noise correlations reaches about 0.03, the
+            // default limit; this test is about the comb, not the plane choice.
+            let cfg = crate::CalConfig {
+                max_plane_corr: 0.05,
+                only_planes: Some(vec![crate::Plane::R]),
+                ..Default::default()
+            };
+            let cal = crate::calibrate(&levels, &cfg).unwrap();
+            (sensor, cal)
+        };
+        let (mut sensor, cal) = calibrate_at(1.0);
+        assert_eq!(cal.gain_step, 1.0);
+        let mut g = Generator::new(cal, Config::default(), TestSeed(Rng::new(8))).unwrap();
+        let mut rng = Rng::new(81);
+        for _ in 0..6 {
+            g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        }
+        let ev = g.drain_events();
+        assert!(ev.is_empty() && g.report().blocks_passed > 0, "{ev:?}");
+
+        let (_, cal) = calibrate_at(14.3);
+        assert!(
+            (cal.gain_step / 14.3 - 1.0).abs() < 0.01,
+            "{}",
+            cal.gain_step
+        );
+        sensor.step = 28.6;
+        let mut g = Generator::new(cal, Config::default(), TestSeed(Rng::new(9))).unwrap();
+        for _ in 0..4 {
+            g.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        }
+        let ev = g.drain_events();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(ev.iter().all(|e| matches!(
+            e,
+            HealthEvent::Comb { measured_step: Some(st), .. } if (st / 28.6 - 1.0).abs() < 0.01
+        )));
+        assert_eq!(g.report().total_m, 0);
     }
 
     /// Regression (iPhone 13 mini run, 2026-12-08: two `PtcSlope` failures in 337,908 blocks,

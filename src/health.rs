@@ -198,41 +198,139 @@ pub fn adaptive_proportion<T: PartialEq>(symbols: &[T], w: usize, cutoff: usize)
     (worst >= cutoff).then_some(worst)
 }
 
-/// Spacing of the digital-gain comb from sorted `(code, count)` pairs: 1.0 when occupied codes
-/// are dense, the mean tooth spacing when they sit on a comb, `None` with fewer than two
-/// occupied codes. Codes with a count below 1 % of the highest count are ignored.
-pub fn estimate_step(hist: &[(u16, u32)]) -> Option<f64> {
-    let maxc = hist.iter().map(|h| h.1).max()?;
-    let thr = (maxc / 100).max(2);
-    let occ: Vec<u16> = hist.iter().filter(|h| h.1 >= thr).map(|h| h.0).collect();
-    if occ.len() < 2 {
-        return None;
-    }
-    let mut gaps: Vec<u16> = occ.windows(2).map(|p| p[1] - p[0]).collect();
-    gaps.sort_unstable();
-    let med = gaps[gaps.len() / 2] as f64;
-    if med <= 1.5 {
-        return Some(1.0);
-    }
-    // A missing tooth shows as a double gap: count it as two steps.
-    let steps: f64 = gaps
-        .iter()
-        .map(|&g| (g as f64 / med).round().max(1.0))
-        .sum();
-    Some((occ[occ.len() - 1] - occ[0]) as f64 / steps)
+/// Shortest and longest comb period [`estimate_step`] looks for, DN.
+pub const COMB_MIN_PERIOD: f64 = 2.0;
+pub const COMB_MAX_PERIOD: f64 = 64.0;
+/// Ratio between neighbouring candidate periods (the peak is refined between them).
+const COMB_GRID_RATIO: f64 = 1.02;
+/// A peak must stand this far above the spectrum's running minimum ...
+const COMB_MIN_EXCESS: f64 = 0.08;
+/// ... and this many times `1 / sqrt(n)` (the sd of one spectrum value is at most `1/sqrt(2n)`).
+const COMB_EXCESS_SE: f64 = 8.0;
+/// The fundamental is the longest period whose peak reaches this share of the highest peak.
+const COMB_FUNDAMENTAL_SHARE: f64 = 0.5;
+
+/// Histogram of `|d|` for same-pixel pair differences `d = v1 - v0`, the input of
+/// [`estimate_step`]. Differences above `max_abs` are not counted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffHistogram {
+    pub counts: Vec<u64>,
 }
 
-/// Sorted `(code, count)` histogram of `values` (sorts in place).
-pub fn histogram(values: &mut [u16]) -> Vec<(u16, u32)> {
-    values.sort_unstable();
-    let mut out: Vec<(u16, u32)> = Vec::new();
-    for &v in values.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == v => last.1 += 1,
-            _ => out.push((v, 1)),
+impl DiffHistogram {
+    /// `|d|` up to 4096 DN: far beyond the noise of any lit pixel the generator credits.
+    pub const MAX_ABS: usize = 4096;
+
+    pub fn new() -> DiffHistogram {
+        DiffHistogram {
+            counts: vec![0; Self::MAX_ABS + 1],
         }
     }
-    out
+
+    #[inline]
+    pub fn add(&mut self, d: i32) {
+        if let Some(c) = self.counts.get_mut(d.unsigned_abs() as usize) {
+            *c += 1;
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.counts.iter().sum()
+    }
+
+    pub fn clear(&mut self) {
+        self.counts.fill(0);
+    }
+}
+
+impl Default for DiffHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Spacing of the digital-gain comb, from the pair-difference histogram: the period `P` (in
+/// `COMB_MIN_PERIOD..=COMB_MAX_PERIOD`) of the lattice the differences sit on, 1.0 when there is
+/// none, `None` with fewer than 64 differences or fewer than two distinct `|d|` (a stuck or
+/// empty sensor).
+///
+/// Why differences (changed 2026-12-08). The old estimator counted every raw code holding at
+/// least 1 % of the busiest code's count and took the median gap. On the iPhone 13 mini the red
+/// codes sit on a grid about 14.27 DN apart (`(16383 - 2112) / 1000`; 51.6 % of values on grid
+/// codes, e.g. code 2832 has 41,672 counts and 2833 has 553), but spatial smear puts more than
+/// 1 % on every code, so it reported 1. A diagonal band of that sensor also has the grid
+/// shifted, which fills a raw-code histogram further. The difference of the same pixel in two
+/// frames keeps the pixel's grid offset out (`d` sits near a multiple of `P` whatever the offset),
+/// so its histogram is translation invariant.
+///
+/// Method. `C(P) = mean cos(2 pi d / P)` over the differences, on a geometric grid of `P`. A smooth
+/// difference distribution (a mixture of Gaussian-like pixel noises) has a characteristic
+/// function that falls as the frequency `1/P` rises, so `C` rises with `P` and never stands
+/// above its value at any longer period. A lattice of period `P` puts a peak in `C` at `P` (and
+/// at `P/2`, `P/3`, ... ) that stands above the running minimum of `C` over longer periods by
+/// about the share of differences on the lattice (0.28 on the iPhone, 0.94 on the synthetic
+/// sensor). The step is the longest period with a local peak of at least
+/// `max(COMB_MIN_EXCESS, COMB_EXCESS_SE / sqrt(n), 0.5 x highest)` excess, refined by a
+/// parabola; 1.0 when no peak reaches the floor. Pure Gaussian noise of sd 1 to 30 DN in 4096
+/// samples gives an excess below 0.08.
+///
+/// Limits: it cannot see a period below 2 or above 64 DN, or one longer than about the noise
+/// sd of the differences (then the lattice has too few teeth inside the noise); and when read
+/// noise is far below one electron, the electron lattice itself (period = conversion gain)
+/// would show as a comb.
+pub fn estimate_step(hist: &DiffHistogram) -> Option<f64> {
+    let counts = &hist.counts;
+    let n = hist.total();
+    if n < 64 || counts.iter().filter(|&&c| c > 0).count() < 2 {
+        return None;
+    }
+    let len = counts.iter().rposition(|&c| c > 0).map_or(0, |i| i + 1);
+    let steps = ((COMB_MAX_PERIOD / COMB_MIN_PERIOD).ln() / COMB_GRID_RATIO.ln()).ceil() as usize;
+    let period = |i: f64| COMB_MIN_PERIOD * COMB_GRID_RATIO.powf(i);
+    let c: Vec<f64> = (0..=steps)
+        .map(|i| {
+            // cos(2 pi d / P) by a rotation recurrence over d = 0, 1, ... (len <= 4097 steps).
+            let w = 2.0 * std::f64::consts::PI / period(i as f64);
+            let (cw, sw) = (w.cos(), w.sin());
+            let (mut re, mut im, mut acc) = (1.0f64, 0.0f64, 0.0f64);
+            for &k in &counts[..len] {
+                acc += k as f64 * re;
+                (re, im) = (re * cw - im * sw, re * sw + im * cw);
+            }
+            acc / n as f64
+        })
+        .collect();
+    // Excess of each value over the lowest value at any longer period.
+    let mut excess = vec![0.0; c.len()];
+    let mut low = f64::INFINITY;
+    for i in (0..c.len()).rev() {
+        low = low.min(c[i]);
+        excess[i] = c[i] - low;
+    }
+    let floor = COMB_MIN_EXCESS.max(COMB_EXCESS_SE / (n as f64).sqrt());
+    let top = excess.iter().copied().fold(0.0, f64::max);
+    if top < floor {
+        return Some(1.0);
+    }
+    let cut = floor.max(COMB_FUNDAMENTAL_SHARE * top);
+    let last = c.len() - 1;
+    let i = (0..=last).rev().find(|&i| {
+        excess[i] >= cut
+            && (i == 0 || excess[i] >= excess[i - 1])
+            && (i == last || excess[i] >= excess[i + 1])
+    })?;
+    let off = if i > 0 && i < last {
+        let (y0, y1, y2) = (c[i - 1], c[i], c[i + 1]);
+        let den = y0 - 2.0 * y1 + y2;
+        if den < 0.0 {
+            (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    Some(period(i as f64 + off))
 }
 
 /// How the photon-transfer slope of a block was measured.
@@ -347,9 +445,12 @@ pub enum HealthEvent {
         block: u64,
         signal_dn: f64,
     },
-    /// The digital-gain comb changed (or vanished, e.g. under a dither).
+    /// The digital-gain comb of a pair's differences changed (or vanished, e.g. under a
+    /// dither). Checked per frame pair: one block's 4096 differences are too few to measure a
+    /// partial comb reliably (iPhone 13 mini, 1200 sampled blocks: the peak fell to 0.13
+    /// against a floor of 0.125, and some blocks reported twice the step).
     Comb {
-        block: u64,
+        frame: u64,
         measured_step: Option<f64>,
         expected_step: f64,
     },
@@ -476,6 +577,61 @@ mod tests {
         }
         assert!(t.tail_log2() >= -SESSION_ALPHA_LOG2, "{t:?}");
         assert!(t.refused && !t.consistent(), "{t:?}");
+    }
+
+    fn diff_hist(ds: impl IntoIterator<Item = i32>) -> DiffHistogram {
+        let mut h = DiffHistogram::new();
+        ds.into_iter().for_each(|d| h.add(d));
+        h
+    }
+
+    /// Regression (iPhone 13 mini review, 2026-12-08): the red codes sit on a grid about
+    /// 14.27 DN apart, `(16383 - 2112) / 1000`, but smear fills every raw code above 1 % of
+    /// the peak, so the old raw-code estimator reported a step of 1. The pair-difference
+    /// histogram of one real pair (fixture: `testdata/iphone13mini-red-pairdiff.txt`, 589,824
+    /// red pixels) must give the grid.
+    #[test]
+    fn comb_step_on_iphone_13_mini_pair_differences() {
+        let mut h = DiffHistogram::new();
+        for line in include_str!("../testdata/iphone13mini-red-pairdiff.txt").lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let mut it = line.split(' ').map(|t| t.parse::<u64>().unwrap());
+            let (d, c) = (it.next().unwrap(), it.next().unwrap());
+            h.counts[d as usize] = c;
+        }
+        assert_eq!(h.total(), 589_824);
+        let step = estimate_step(&h).unwrap();
+        assert!((step / 14.271 - 1.0).abs() < 0.01, "step {step}");
+    }
+
+    /// No lattice: Gaussian differences (a step-1 sensor such as the moto g, whose pair
+    /// differences span about 21 codes, up to a wide lit one) give 1. A lattice of any period in
+    /// range, with the noise wider than the period, gives that period. A stuck pixel set gives
+    /// `None`.
+    #[test]
+    fn comb_step_estimator() {
+        let mut rng = crate::synth::Rng::new(0xC0B);
+        for sd in [0.7, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 120.0] {
+            for _ in 0..20 {
+                let h = diff_hist((0..4096).map(|_| (sd * rng.normal()).round() as i32));
+                assert_eq!(estimate_step(&h), Some(1.0), "sd {sd}");
+            }
+        }
+        for p in [2.0, 3.0, 4.0, 7.5, 14.3, 20.0, 40.0] {
+            // Pixels on a lattice with a per-pixel offset, as values `round(p k + offset)`.
+            let h = diff_hist((0..4096).map(|_| {
+                let off = rng.uniform() * p;
+                let k0 = (60.0 / p * rng.normal()).round();
+                let k1 = (60.0 / p * rng.normal()).round();
+                ((p * k1 + off).round() - (p * k0 + off).round()) as i32
+            }));
+            let est = estimate_step(&h).unwrap();
+            assert!((est / p - 1.0).abs() < 0.01, "period {p}: {est}");
+        }
+        assert_eq!(estimate_step(&diff_hist(vec![0; 5000])), None);
+        assert_eq!(estimate_step(&diff_hist(vec![3, -3])), None);
     }
 
     #[test]
