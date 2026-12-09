@@ -166,7 +166,8 @@ pub struct BlockClaim {
     pub block: u64,
     /// Extractor input bits.
     pub n: usize,
-    /// Credited min-entropy, bits, after the deduction for what the claim itself reveals.
+    /// Credited min-entropy, bits, after the deduction for what the claim and the next pair's
+    /// checks reveal. A whole number (rounded down), so that it is a function of `m`.
     pub k: f64,
     /// Output bits.
     pub m: usize,
@@ -298,6 +299,31 @@ struct Totals {
 
 const SKIP: u8 = u8::MAX;
 
+/// A soft or gross reuse failure publishes its band's correlation on this grid (per unit), so
+/// the event carries at most `2 * REUSE_CORR_GRID + 1` values (review doc 12, D3).
+const REUSE_CORR_GRID: f64 = 100.0;
+
+/// A `SceneChange` publishes its moved fraction on this grid (per unit).
+const SCENE_FRACTION_GRID: f64 = 1000.0;
+
+/// Bits charged to every block for what the **next** pair's checks publish about the data of
+/// the pair (or pairs) the block came from (review doc 12, D3). The next pair's reuse check
+/// correlates its differences with this pair's (already credited) differences, and its motion
+/// check reads this pair's sums. What it publishes is one of: no such failure; a reuse failure
+/// (band, correlation on the 0.01 grid, gross or soft); a scene change (fraction on the 0.001
+/// grid). Each pair's data is read by one later pair only (`process_pair` stores even a failed
+/// pair as the next estimate), so one such outcome per block suffices; the block's own
+/// outcome is its pass/fail bit.
+fn next_pair_leak_bits(bands: usize) -> f64 {
+    let outcomes =
+        1.0 + 2.0 * bands as f64 * (2.0 * REUSE_CORR_GRID + 1.0) + (SCENE_FRACTION_GRID + 1.0);
+    outcomes.log2().ceil()
+}
+
+fn on_grid(x: f64, per_unit: f64) -> f64 {
+    (x * per_unit).round() / per_unit
+}
+
 /// Bits of model min-entropy a symbol loses when its credit bin came from the current pair's
 /// own sum (the lower of the two bounds, [`Generator::credit_bin`]).
 ///
@@ -372,7 +398,8 @@ pub struct Generator {
     pending: Option<RawFrame>,
     /// Hash of every frame seen in this session (8 bytes per frame).
     seen: HashSet<u64>,
-    /// The last pair that passed the frame checks, interleaved `(v0, v1)` per clean pixel.
+    /// The last pair whose frames were valid (passed or failed the pair checks), interleaved
+    /// `(v0, v1)` per clean pixel. A signal estimate only when `est_ok`.
     prev: Vec<u16>,
     has_prev: bool,
     /// `prev` is a valid signal estimate for the next pair (no failure since it was taken).
@@ -507,8 +534,10 @@ impl Generator {
             } else {
                 (1u16 << cfg.symbol_bits) - 1
             },
-            // The claim reveals m (one of at most n + 1 values) and that the block passed.
-            leak_bits: ((n_bits + 1) as f64).log2().ceil() + 1.0,
+            // The claim reveals m (one of at most n + 1 values; the published k is a function of
+            // it) and that the block passed; the next pair's checks reveal one more outcome about
+            // the block's pair (`next_pair_leak_bits`).
+            leak_bits: ((n_bits + 1) as f64).log2().ceil() + 1.0 + next_pair_leak_bits(bands.len()),
             prev: vec![0; 2 * clean_idx.len()],
             clean_idx,
             bands,
@@ -725,6 +754,16 @@ impl Generator {
         self.note_failure(hard);
     }
 
+    /// A frame check of the pair `(a, b)` failed. The pair is also stored as the next estimate
+    /// (it is not credited: `frame_failure_tier` clears `est_ok`, so the next pair only primes).
+    /// Then the next pair's reuse and motion checks read this pair, not the last passing one,
+    /// so a pair whose blocks were output is read by one later pair only (review doc 12, D3:
+    /// `next_pair_leak_bits` pays for one outcome).
+    fn pair_failure(&mut self, ev: HealthEvent, hard: bool, a: &RawFrame, b: &RawFrame) {
+        self.frame_failure_tier(ev, hard);
+        self.store_prev(a, b);
+    }
+
     /// Undo every block completed in the current pair and drop the partial block.
     fn rollback(&mut self, snap: Totals) {
         self.out[snap.out_len..].zeroize();
@@ -788,16 +827,17 @@ impl Generator {
         }
         let total = self.clean_idx.len() as f64;
         if clipped as f64 > self.cfg.max_clipped_fraction * total {
-            self.frame_failure(HealthEvent::Clipping {
+            let ev = HealthEvent::Clipping {
                 frame: fno,
                 fraction: clipped as f64 / total,
-            });
+            };
+            self.pair_failure(ev, true, a, b);
             return;
         }
         let fraction = same as f64 / usable.max(1) as f64;
         if fraction > self.cfg.near_duplicate_fraction {
             let kind = DuplicateKind::NearIdentical { fraction };
-            self.frame_failure(HealthEvent::DuplicateFrame { frame: fno, kind });
+            self.pair_failure(HealthEvent::DuplicateFrame { frame: fno, kind }, true, a, b);
             return;
         }
         // Frame reuse, per row band: soft above max(reuse_min_corr, 6 / sqrt(n)), gross (hard)
@@ -825,16 +865,25 @@ impl Generator {
                 .record(p_pair.min(1.0), worst.is_some_and(|w| !w.2));
         }
         if let Some((band, corr, gross)) = worst {
+            // Published on a 0.01 grid: it is a statistic of the previous pair's credited
+            // differences (`next_pair_leak_bits`).
+            let corr = on_grid(corr, REUSE_CORR_GRID);
             let kind = DuplicateKind::Correlated { band, corr, gross };
-            self.frame_failure_tier(HealthEvent::DuplicateFrame { frame: fno, kind }, gross);
+            self.pair_failure(
+                HealthEvent::DuplicateFrame { frame: fno, kind },
+                gross,
+                a,
+                b,
+            );
             return;
         }
         let moved_frac = moved as f64 / checked.max(1) as f64;
         if moved_frac > self.cfg.max_motion_fraction {
-            self.frame_failure(HealthEvent::SceneChange {
+            let ev = HealthEvent::SceneChange {
                 frame: fno,
-                fraction: moved_frac,
-            });
+                fraction: on_grid(moved_frac, SCENE_FRACTION_GRID),
+            };
+            self.pair_failure(ev, true, a, b);
             return;
         }
         // Digital-gain comb of the pair's differences (all usable pixels): a step that moved
@@ -851,11 +900,12 @@ impl Generator {
             health::StepEstimate::Stuck | health::StepEstimate::TooFew => false,
         };
         if !pass {
-            self.frame_failure(HealthEvent::Comb {
+            let ev = HealthEvent::Comb {
                 frame: fno,
                 measured_step: est.step(),
                 expected_step: step,
-            });
+            };
+            self.pair_failure(ev, true, a, b);
             return;
         }
         if !self.est_ok {
@@ -1070,7 +1120,9 @@ impl Generator {
         let n_90b = fails.len() - n_other;
         self.tally.record(p_alarm, n_90b > 0);
 
-        let k = self.cfg.safety * k_raw - self.leak_bits;
+        // Published as an integer: then `m = k - overhead` and `k` says nothing `m` does not
+        // (review doc 12, D3). The unrounded value also carried the gain grid and the bins.
+        let k = (self.cfg.safety * k_raw - self.leak_bits).floor();
         let m = toeplitz::output_len(k, self.cfg.eps_log2);
         if fails.is_empty() && m == 0 {
             let needed = toeplitz::overhead_bits(self.cfg.eps_log2);
@@ -1438,6 +1490,9 @@ mod tests {
         let last = r.last.unwrap();
         assert_eq!(last.n, 4096 * 8);
         assert_eq!(last.m, toeplitz::output_len(last.k, 64));
+        // The published k is a whole number, so it is m + 190 (review doc 12, D3).
+        assert_eq!(last.k.fract(), 0.0);
+        assert_eq!(last.k, last.m as f64 + 190.0);
         assert_eq!((last.delta_log2, last.seed_id), (64, "v1"));
         assert_eq!((r.delta_log2, r.seed_id), (64, "v1"));
         // Shot-noise model at 200..1000 DN gives 3.4..4.4 bits; credited at half, at the signal
@@ -2239,6 +2294,40 @@ mod tests {
         assert!(
             worst > 0.5,
             "the grid must exercise credited outcomes ({worst})"
+        );
+    }
+
+    /// Review doc 12, D3. The leak charge covers m, pass/fail and one outcome of the next pair's
+    /// checks; after a failed pair the next pair reads the failed pair, not the last passing one
+    /// (whose blocks were output), so that outcome happens once per pair.
+    #[test]
+    fn next_pair_checks_read_each_output_pair_once() {
+        let (sensor, cal) = fixture();
+        let mut gen = Generator::new(cal, Config::default()).unwrap();
+        // 10 row bands on the fixture: 1 + 2 * 10 * 201 + 1001 = 5022 outcomes, 13 bits.
+        assert_eq!(gen.bands.len(), 10);
+        assert_eq!(gen.leak_bits, 16.0 + 1.0 + 13.0);
+        let mut rng = Rng::new(31);
+        for _ in 0..6 {
+            gen.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        }
+        assert!(gen.report().blocks_passed > 0 && gen.est_ok);
+        // A clipped pair fails its frame checks and becomes the estimate the next pair reads.
+        let mut a = sensor.frame(1000.0, &mut rng);
+        let b = sensor.frame(1000.0, &mut rng);
+        let white = a.white_level;
+        a.samples.iter_mut().step_by(3).for_each(|v| *v = white);
+        gen.feed(a.clone()).unwrap();
+        gen.feed(b.clone()).unwrap();
+        assert!(has(&gen.drain_events(), |e| matches!(
+            e,
+            HealthEvent::Clipping { .. }
+        )));
+        assert!(!gen.est_ok);
+        let first = gen.clean_idx[0] as usize;
+        assert_eq!(
+            (gen.prev[0], gen.prev[1]),
+            (a.samples[first], b.samples[first])
         );
     }
 }
