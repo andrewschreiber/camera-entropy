@@ -7,8 +7,8 @@
 //! Mansour–Nisan–Tiwari 1990).
 //!
 //! Leftover hash lemma with side information (Tomamichel–Schaffner–Smith–Renner 2011): if the
-//! block has `H_min(X | E) >= k`, the output is within `2^-(k - m)/2` of uniform **on average
-//! over a uniform seed**.
+//! block has `H_min(X | E) >= k`, the output is within `(1/2) 2^((m - k)/2)` of uniform **on
+//! average over a uniform seed**.
 //!
 //! # A fixed public seed (changed 2026-12-08)
 //! The seed is no longer drawn per block from the OS CSPRNG: it is one fixed public string,
@@ -19,12 +19,13 @@
 //! - For 2-universal hashing, `Delta_s <= (1/2) sqrt(2^m Col(h_s(X)) - 1)` and
 //!   `E_s[Col(h_s(X))] <= 2^-H_2(X) + 2^-m`, so `E_s[Delta_s^2] <= 2^(m - k) / 4` (`H_2 >=
 //!   H_min`; with classical side information, average-case `H_min(X | E)`).
-//! - Chebyshev on `Delta_s^2`: `P_s[Delta_s > eps] <= 2^(m - k - 2) / eps^2`. With
+//! - Markov's inequality on `Delta_s^2`: `P_s[Delta_s > eps] <= 2^(m - k - 2) / eps^2`. With
 //!   `eps = 2^-eps_log2` and that chance at most `delta = 2^-SEED_DELTA_LOG2`,
 //!   `m = floor(k - 2 eps_log2 - SEED_DELTA_LOG2 + 2)` ([`output_len`]): 190 bits below `k` at
 //!   `eps = delta = 2^-64`, 62 more than the 128 of a fresh seed. (Markov on `Delta_s`, with
 //!   `E_s[Delta_s] <= sqrt(E_s[Delta_s^2]) <= 2^((m - k)/2 - 1)`, would need
-//!   `m <= k - 2 eps_log2 - 2 SEED_DELTA_LOG2 + 2 = k - 254`: 64 bits more than Chebyshev.)
+//!   `m <= k - 2 eps_log2 - 2 SEED_DELTA_LOG2 + 2 = k - 254`: 64 bits more than Markov on
+//!   `Delta_s^2`.)
 //! - A session reuses the seed for `N` blocks. With `Delta_i` the distance of block `i` given
 //!   the earlier blocks' inputs (each block has `H_min >= k_i` given them), the hybrid argument
 //!   gives `Delta_total(s) <= sum_i Delta_i(s)`, so `E_s[Delta_total^2] <= N sum_i E_s[Delta_i^2]

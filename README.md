@@ -136,7 +136,9 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
 2. **"h per symbol from the live model":**
    - Shot noise only (lit sensor), with the worst case over the grid offset.
    - Evaluated at the lower edge of the 1/8-octave bin of each pixel's signal lower bound. The
-     bound comes from the previous pair, so the credit never depends on the credited samples.
+     bound comes from the previous pair. The credit still depends on the credited samples
+     through the measured gain (next item), which can only lower it (corrected 2026-12-09:
+     this said the credit "never depends on the credited samples").
      Each pixel's true signal is below its bound with probability about 0.13 % (z = 3). Those
      few pixels are credited at most a few bins high. I count this as covered by the safety
      factor, not as a formal bound.
@@ -262,8 +264,8 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       as little-endian words; a block uses its first `n + m − 1` bits. Before, it was fresh
       per block from the OS CSPRNG through a `SeedSource`; the claim no longer rests on it.
     - The bound holds over the choice of the seed (modelled as uniform and independent of the
-      camera): Chebyshev on `E_s[Δ²] ≤ 2^(m−k)/4` gives Δ ≤ ε for all but a δ = 2⁻⁶⁴ share of
-      seeds at `m = k − 190`, 62 bits below the fresh-seed `k − 128`. A session of N blocks
+      camera): Markov's inequality on `Δ²`, with `E_s[Δ²] ≤ 2^(m−k)/4`, gives Δ ≤ ε for all
+      but a δ = 2⁻⁶⁴ share of seeds at `m = k − 190`, 62 bits below the fresh-seed `k − 128`. A session of N blocks
       is within N·ε with the same δ (hybrid argument), so `union_eps_log2` keeps its meaning.
     - Open: a source chosen with knowledge of the seed is not covered. SPEC §4 gives the
       analysis for a camera attacker who sets the light; it needs outside review.
