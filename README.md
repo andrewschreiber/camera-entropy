@@ -154,7 +154,8 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
    - The lowest of the model at the calibrated and the measured gain.
    - `k` also loses `⌈log2(n + 1)⌉ + 1` bits for the leakage of `m` and the pass/fail outcome,
      and `L` bits for one outcome of the next pair's reuse and motion checks, which read this
-     pair's credited data (13 to 18 bits; added 2026-12-09, review doc 12 D3). `k` is
+     pair's credited data (13 to 18 bits; added 2026-12-09, review doc 12 D3), and 1 bit of
+     slack for the coupling criterion's numerical excess (D2). `k` is
      published rounded down, so it is a function of `m`. SPEC §4 lists what is published.
 3. **"Assessed bound":**
    - The model at the brightest calibrated signal bin, so live accounting never extrapolates

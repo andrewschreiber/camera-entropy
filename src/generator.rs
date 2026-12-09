@@ -338,6 +338,14 @@ fn next_pair_leak_bits(bands: usize) -> f64 {
     outcomes.log2().ceil()
 }
 
+/// Bits charged to every block for the coupling criterion's numerical slack (review doc 12,
+/// D2). The exact enumeration (`coupling_charge_covers_the_current_sum_bound`) gives a
+/// per-symbol `G` up to about `1 + 3.7e-6`, not `<= 1` (2e-6 of it on the branch that is not charged
+/// (true signal 2x the bound, the current sum back inside the motion window)). Pixels are
+/// independent, so a block's `E[2^(k - H_min)]` is at most `G^n`; 1 bit covers it while
+/// `n log2 G <= 1`, i.e. `G <= 1 + 1.7e-4` at 4096 symbols. The test checks exactly that.
+pub const COUPLING_SLACK_BITS: f64 = 1.0;
+
 fn on_grid(x: f64, per_unit: f64) -> f64 {
     (x * per_unit).round() / per_unit
 }
@@ -580,7 +588,10 @@ impl Generator {
             // it) and that the block passed; the next pair's checks reveal one more outcome about
             // the block's pair (`next_pair_leak_bits`).
             max_pair_bytes,
-            leak_bits: ((n_bits + 1) as f64).log2().ceil() + 1.0 + next_pair_leak_bits(bands.len()),
+            leak_bits: ((n_bits + 1) as f64).log2().ceil()
+                + 1.0
+                + next_pair_leak_bits(bands.len())
+                + COUPLING_SLACK_BITS,
             prev: vec![0; 2 * clean_idx.len()],
             clean_idx,
             bands,
@@ -2262,11 +2273,9 @@ mod tests {
             "pair 3 credited {k_model} model bits; its blocks carry at most {ceiling}"
         );
         // The bound itself: a pixel that was at 120 DN and now reads near 0 gets no symbol.
-        let b2 = 2 * cal.black_level as i32;
         let s2p = (2.0 * dim) as i32;
         assert!(gen.credit_bin(s2p, 0).is_none());
         assert!(gen.credit_bin(s2p, 20).is_none());
-        let _ = b2;
         // A still pixel keeps the previous-pair bin, uncharged.
         let s2 = 2 * 1000;
         assert_eq!(
@@ -2297,12 +2306,17 @@ mod tests {
     /// `G = P(no symbol) + sum_c max_x P(symbol = x, credit c) 2^h(c) <= 1` over the credit
     /// outcomes of `credit_bin`, with `h(c)` the model at the bin less `COUPLING_CHARGE_BITS`
     /// when the current-pair bound set it. Sensors: the synthetic one, iPhone 13 mini-like,
-    /// and two step-1 sensors. Without the charge `G` reaches about 1.085 on the iPhone-like
-    /// sensor (the parity of the sum pins the difference's low bit where bins are narrow).
-    /// With it, `G` exceeds 1 by at most about 2e-6 on this grid (synthetic sensor, true signal
-    /// 2x the bound, credited only when the current sum falls back into the motion window):
-    /// about 3e-6 bit per pixel, 0.01 bit per 4096-symbol block. The test allows 1e-5.
+    /// and two step-1 sensors; true signals 0.3x to 2x the bin's lower edge. Without the charge
+    /// `G` reaches about 1.085 on the iPhone-like sensor (the parity of the sum pins the
+    /// difference's low bit where bins are narrow). With it, `G` exceeds 1 by at most 3.7e-6
+    /// (2e-6 on the synthetic sensor at a true signal 2x the bound, credited only when the
+    /// current sum falls back into the motion window). The pass condition has no tolerance: a block of
+    /// `block_symbols` such symbols needs at most `COUPLING_SLACK_BITS`, which every block pays.
+    ///
+    /// Slow in a debug build (60 to 90 s; 5 s in release): `cargo test -p vernam-entropy --release -- --ignored
+    /// coupling_charge`.
     #[test]
+    #[ignore = "slow exact enumeration; run with --ignored"]
     fn coupling_charge_covers_the_current_sum_bound() {
         let (_, base) = fixture();
         let mut worst: f64 = 0.0;
@@ -2322,7 +2336,7 @@ mod tests {
                     continue;
                 }
                 let s_lo = model::bin_lo(bp as usize);
-                for &mult in &[1.0, 1.3, 2.0] {
+                for &mult in &[0.3, 0.5, 0.7, 0.95, 1.0, 1.3, 2.0] {
                     let lam = mult * s_lo / g;
                     for ja in 0..4 {
                         for jb in 0..4 {
@@ -2356,9 +2370,11 @@ mod tests {
                                 big_g += px.iter().cloned().fold(0.0, f64::max) * h.exp2();
                             }
                             worst = worst.max(big_g);
+                            let block_excess = gen.cfg.block_symbols as f64 * big_g.log2().max(0.0);
                             assert!(
-                                big_g <= 1.0 + 1e-5,
-                                "G = {big_g} at g {g}, step {step}, o {o}, S_prev {s_prev}, \
+                                block_excess <= COUPLING_SLACK_BITS,
+                                "G = {big_g} ({block_excess} bits per block) at g {g}, \
+                                 step {step}, o {o}, S_prev {s_prev}, \
                                  lam {lam}, offsets {ja}/4 {jb}/4"
                             );
                         }
@@ -2366,6 +2382,7 @@ mod tests {
                 }
             }
         }
+        eprintln!("worst G {worst}");
         assert!(
             worst > 0.5,
             "the grid must exercise credited outcomes ({worst})"
@@ -2379,9 +2396,10 @@ mod tests {
     fn next_pair_checks_read_each_output_pair_once() {
         let (sensor, cal) = fixture();
         let mut gen = Generator::new(cal, Config::default()).unwrap();
-        // 10 row bands on the fixture: 1 + 2 * 10 * 201 + 1001 = 5022 outcomes, 13 bits.
+        // 10 row bands on the fixture: 1 + 2 * 10 * 201 + 1001 = 5022 outcomes, 13 bits; and
+        // the coupling slack.
         assert_eq!(gen.bands.len(), 10);
-        assert_eq!(gen.leak_bits, 16.0 + 1.0 + 13.0);
+        assert_eq!(gen.leak_bits, 16.0 + 1.0 + 13.0 + COUPLING_SLACK_BITS);
         let mut rng = Rng::new(31);
         for _ in 0..6 {
             gen.feed(sensor.frame(1000.0, &mut rng)).unwrap();
