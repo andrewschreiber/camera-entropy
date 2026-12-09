@@ -10,10 +10,12 @@
 //! The FFI implements one on an append-only file; [`MemoryLedger`] keeps a session's digests in
 //! memory (tests, and `Generator::new`, which then protects one session only).
 //!
-//! Durability order: the generator records both frames of a pair and calls
-//! [`FrameLedger::sync`] **before** it processes the pair, so no byte made from a frame exists
-//! before that frame's digest is durable. A crash can leave digests of frames that never made
-//! output; that only refuses those frames later.
+//! Durability order: the generator records each frame's digest when it is fed and calls
+//! [`FrameLedger::sync`] in [`crate::Generator::read`], **before** any byte is copied out, so
+//! no byte leaves before the digests of the frames it came from are durable. A crash before
+//! that sync loses the unsynced digests and the bytes made from them, which nobody saw: those
+//! frames fed again give the same bytes, but no one holds the first copy. A crash after it can
+//! leave digests of frames whose bytes were never read; that only refuses those frames later.
 
 use std::collections::HashSet;
 
@@ -50,7 +52,9 @@ pub trait FrameLedger: Send {
     fn contains(&self, digest: &FrameDigest) -> bool;
     /// Adds `digest`. It need not be durable until [`FrameLedger::sync`] returns.
     fn record(&mut self, digest: &FrameDigest) -> Result<(), LedgerError>;
-    /// Makes every recorded digest durable (on a file: written and fsynced).
+    /// Makes every recorded digest durable (on a file: written and fsynced). After it fails
+    /// once it must keep failing (and `record` too): a later success could follow a half-written
+    /// record, and the generator lets bytes out on the next success.
     fn sync(&mut self) -> Result<(), LedgerError>;
 }
 

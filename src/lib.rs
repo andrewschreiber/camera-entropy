@@ -17,7 +17,7 @@
 //!     gen.feed(f).unwrap();
 //! }
 //! let mut pad = vec![0u8; gen.available()];
-//! gen.read(&mut pad);
+//! gen.read(&mut pad).unwrap(); // syncs the frame ledger first
 //! let report = gen.report(); // k, m, eps per block, blocks dropped, grade
 //! # let _ = report;
 //! ```

@@ -171,7 +171,7 @@ pub enum FeedError {
     /// pair only primes the signal estimate (so no pair spans the pause, and a scene that moved
     /// meanwhile does not fail the motion check). No credited byte is lost.
     BufferFull { available: usize, cap: usize },
-    /// The frame ledger could not record or sync the frame's digest. The frame was not used,
+    /// The frame ledger could not record the frame's digest. The frame was not used,
     /// the pending first frame is dropped and the next pair only primes. A file ledger refuses
     /// every later call after a failed write: open a new generator on it.
     Ledger(LedgerError),
@@ -714,8 +714,8 @@ impl Generator {
             });
             return Ok(0);
         }
-        // The frame ledger: refuse a frame fed before on this device; record this one, and make
-        // both frames of a pair durable before any byte is made from them.
+        // The frame ledger: refuse a frame fed before on this device and record this one. The
+        // digests are made durable lazily, in `read`, before any byte made from them leaves.
         let digest = frame_digest(&frame, self.cal.clean);
         if self.ledger.contains(&digest) {
             self.frame_failure(HealthEvent::DuplicateFrame {
@@ -724,15 +724,7 @@ impl Generator {
             });
             return Ok(0);
         }
-        let completes = self.pending.is_some();
-        let durable = self.ledger.record(&digest).and_then(|()| {
-            if completes {
-                self.ledger.sync()
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(e) = durable {
+        if let Err(e) = self.ledger.record(&digest) {
             self.pending = None;
             self.est_ok = false;
             return Err(FeedError::Ledger(e));
@@ -753,14 +745,22 @@ impl Generator {
     }
 
     /// Move up to `buf.len()` output bytes into `buf`; returns how many.
-    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+    ///
+    /// First makes every recorded frame digest durable ([`FrameLedger::sync`]): no byte leaves
+    /// before the digests of the frames it came from. If that fails, no byte leaves and the
+    /// error is returned (a file ledger then fails every later call).
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, LedgerError> {
         let n = buf.len().min(self.out.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ledger.sync()?;
         buf[..n].copy_from_slice(&self.out[..n]);
         self.out.copy_within(n.., 0);
         let keep = self.out.len() - n;
         self.out[keep..].zeroize();
         self.out.truncate(keep);
-        n
+        Ok(n)
     }
 
     /// Health events since the last call.
@@ -1638,7 +1638,7 @@ mod tests {
         assert_eq!(r.bytes_available as u64, r.total_m / 8);
         assert_eq!(r.grade, Some(Grade::Trng));
         let mut pad = vec![0u8; r.bytes_available];
-        assert_eq!(gen.read(&mut pad), pad.len());
+        assert_eq!(gen.read(&mut pad), Ok(pad.len()));
         assert_eq!(gen.available(), 0);
         let ones: u32 = pad.iter().map(|b| b.count_ones()).sum();
         let frac = ones as f64 / (8 * pad.len()) as f64;
@@ -2518,7 +2518,7 @@ mod tests {
             }
             assert!(gen.available() <= cap);
             if i == 30 {
-                read += gen.read(&mut buf);
+                read += gen.read(&mut buf).unwrap();
             }
         }
         let r = gen.report();
@@ -2528,54 +2528,84 @@ mod tests {
         assert_eq!((read + gen.available()) as u64, r.total_m / 8);
     }
 
-    /// A ledger shared between generators (a stand-in for the device's file), whose sync can be
-    /// made to fail.
+    /// A stand-in for the device's ledger file: `durable` is what survives the generator (and
+    /// a crash); records stay in `pending` until `sync`, which can be made to fail.
     #[derive(Clone, Default)]
     struct SharedLedger {
-        seen: std::sync::Arc<std::sync::Mutex<(HashSet<crate::FrameDigest>, usize, bool)>>,
+        state: std::sync::Arc<std::sync::Mutex<LedgerState>>,
+        pending: Vec<crate::FrameDigest>,
+    }
+
+    #[derive(Default)]
+    struct LedgerState {
+        durable: HashSet<crate::FrameDigest>,
+        syncs: usize,
+        fail: bool,
     }
 
     impl FrameLedger for SharedLedger {
         fn contains(&self, d: &crate::FrameDigest) -> bool {
-            self.seen.lock().unwrap().0.contains(d)
+            self.pending.contains(d) || self.state.lock().unwrap().durable.contains(d)
         }
         fn record(&mut self, d: &crate::FrameDigest) -> Result<(), LedgerError> {
-            self.seen.lock().unwrap().0.insert(*d);
+            self.pending.push(*d);
             Ok(())
         }
         fn sync(&mut self) -> Result<(), LedgerError> {
-            let mut g = self.seen.lock().unwrap();
-            g.1 += 1;
-            if g.2 {
-                Err(LedgerError("disk full".into()))
-            } else {
-                Ok(())
+            let mut g = self.state.lock().unwrap();
+            g.syncs += 1;
+            if g.fail {
+                return Err(LedgerError("disk full".into()));
             }
+            g.durable.extend(self.pending.drain(..));
+            Ok(())
         }
     }
 
-    /// Review doc 12, D1: frames fed to an earlier generator on the same ledger are refused
-    /// (a hard `Replayed` failure, no bytes), and no byte is made from a pair whose digests
-    /// were not synced.
+    /// Review doc 12, D1: frames whose bytes were read are refused by a later generator on the
+    /// same ledger (a hard `Replayed` failure, no bytes). The digests are synced lazily: not
+    /// per pair, but before bytes leave in `read`; bytes nobody read are lost with their
+    /// unsynced digests, and a failed sync lets no byte leave.
     #[test]
     fn frames_from_an_earlier_session_are_refused() {
         let (sensor, cal) = fixture();
         let ledger = SharedLedger::default();
         let mut rng = Rng::new(17);
         let frames: Vec<RawFrame> = (0..12).map(|_| sensor.frame(1000.0, &mut rng)).collect();
-        let mut first =
-            Generator::with_ledger(cal.clone(), Config::default(), Box::new(ledger.clone()))
-                .unwrap();
+        let open = || {
+            let l = SharedLedger {
+                state: ledger.state.clone(),
+                pending: Vec::new(),
+            };
+            Generator::with_ledger(cal.clone(), Config::default(), Box::new(l)).unwrap()
+        };
+        let state = || ledger.state.lock().unwrap();
+        let counts = || {
+            let g = state();
+            (g.syncs, g.durable.len())
+        };
+
+        // Fed but never read, then dropped (a crash): nothing was durable, nothing left.
+        let mut lost = open();
+        for f in &frames {
+            lost.feed(f.clone()).unwrap();
+        }
+        assert!(lost.available() > 0);
+        assert_eq!(counts(), (0, 0));
+        drop(lost);
+
+        // The same frames again: accepted (their earlier bytes were never seen), then read.
+        let mut first = open();
         for f in &frames {
             first.feed(f.clone()).unwrap();
         }
-        assert!(first.available() > 0);
-        assert_eq!(ledger.seen.lock().unwrap().1, 6, "one sync per pair");
+        let mut pad = vec![0u8; first.available()];
+        assert!(!pad.is_empty());
+        assert_eq!(first.read(&mut pad), Ok(pad.len()));
+        assert_eq!(counts(), (1, 12));
         drop(first);
 
-        let mut second =
-            Generator::with_ledger(cal.clone(), Config::default(), Box::new(ledger.clone()))
-                .unwrap();
+        let mut second = open();
         for f in &frames {
             assert_eq!(second.feed(f.clone()), Ok(0));
         }
@@ -2594,16 +2624,19 @@ mod tests {
             .count();
         assert_eq!(replays, frames.len());
         assert_eq!((second.available(), second.report().failures), (0, 12));
+        drop(second);
 
-        // A failed sync: the pair is not processed and the error says why.
-        ledger.seen.lock().unwrap().2 = true;
-        let mut third =
-            Generator::with_ledger(cal, Config::default(), Box::new(ledger.clone())).unwrap();
-        third.feed(sensor.frame(1000.0, &mut rng)).unwrap();
-        assert!(matches!(
-            third.feed(sensor.frame(1000.0, &mut rng)),
-            Err(FeedError::Ledger(_))
-        ));
-        assert_eq!((third.available(), third.report().pairs), (0, 0));
+        // A failed sync: no byte leaves and the error says why.
+        state().fail = true;
+        let mut third = open();
+        for _ in 0..12 {
+            third.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        }
+        let before = third.available();
+        assert!(before > 0);
+        let mut buf = vec![0u8; before];
+        assert!(third.read(&mut buf).is_err());
+        assert_eq!(third.available(), before);
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }
