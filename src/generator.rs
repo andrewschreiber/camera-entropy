@@ -22,7 +22,7 @@ use zeroize::Zeroize;
 use crate::calibration::Calibration;
 use crate::frame::RawFrame;
 use crate::health::{self, BinStat, DuplicateKind, HealthEvent, PtcMethod};
-use crate::ledger::{frame_digest, FrameLedger, LedgerError, MemoryLedger};
+use crate::ledger::{frame_digests, FrameLedger, LedgerError, MemoryLedger};
 use crate::model;
 use crate::toeplitz;
 
@@ -716,15 +716,18 @@ impl Generator {
         }
         // The frame ledger: refuse a frame fed before on this device and record this one. The
         // digests are made durable lazily, in `read`, before any byte made from them leaves.
-        let digest = frame_digest(&frame, self.cal.clean);
-        if self.ledger.contains(&digest) {
+        // Each phase has its own digest: check the clean ones, record all four, so a phase fed
+        // under one calibration is refused under another whose clean phases differ.
+        let digests = frame_digests(&frame);
+        let clean = self.cal.clean;
+        if (0..4).any(|p| clean[p] && self.ledger.contains(&digests[p])) {
             self.frame_failure(HealthEvent::DuplicateFrame {
                 frame: fno,
                 kind: DuplicateKind::Replayed,
             });
             return Ok(0);
         }
-        if let Err(e) = self.ledger.record(&digest) {
+        if let Err(e) = digests.iter().try_for_each(|d| self.ledger.record(d)) {
             self.pending = None;
             self.est_ok = false;
             return Err(FeedError::Ledger(e));
@@ -2602,7 +2605,7 @@ mod tests {
         let mut pad = vec![0u8; first.available()];
         assert!(!pad.is_empty());
         assert_eq!(first.read(&mut pad), Ok(pad.len()));
-        assert_eq!(counts(), (1, 12));
+        assert_eq!(counts(), (1, 4 * 12));
         drop(first);
 
         let mut second = open();
