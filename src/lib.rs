@@ -31,6 +31,7 @@ pub mod frame;
 pub mod generator;
 mod gf2;
 pub mod health;
+pub mod ledger;
 pub mod model;
 #[cfg(any(test, feature = "synth"))]
 pub mod synth;
@@ -40,3 +41,4 @@ pub use calibration::{calibrate, CalConfig, CalError, Calibration, PixelMask, CA
 pub use frame::{Cfa, FrameError, Plane, RawFrame};
 pub use generator::{BlockClaim, Config, ConfigError, FeedError, Generator, Grade, Report};
 pub use health::{BinStat, DuplicateKind, HealthEvent, PtcMethod};
+pub use ledger::{FrameDigest, FrameLedger, LedgerError, MemoryLedger};

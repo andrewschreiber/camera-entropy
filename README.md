@@ -124,6 +124,8 @@ The phone throughput is not measured.
 - regression: frames that are 75 % dark get no more credit than their lit pixels carry;
 - regression (review doc 12, D2): a light that dims between pairs is not credited at the old
   level, and the coupling charge keeps the average-case criterion `G <= 1` by exact enumeration;
+- regression (review doc 12, D1): frames fed to an earlier generator on the same frame ledger
+  fail hard (`Replayed`), and a pair whose digests did not sync makes no bytes;
 - the fixed seed's test vector (first and last 32 bytes, SHA-256 of the 262,144-byte stream).
 
 The `synth` feature exposes the synthetic sensor (`synth::Sensor`, `synth::Rng`).

@@ -22,6 +22,7 @@ use zeroize::Zeroize;
 use crate::calibration::Calibration;
 use crate::frame::RawFrame;
 use crate::health::{self, BinStat, DuplicateKind, HealthEvent, PtcMethod};
+use crate::ledger::{frame_digest, FrameLedger, LedgerError, MemoryLedger};
 use crate::model;
 use crate::toeplitz;
 
@@ -153,7 +154,7 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedError {
     /// Too many consecutive health failures; call [`Generator::reset_halt`] after fixing the
     /// capture (e.g. re-run calibration).
@@ -163,6 +164,10 @@ pub enum FeedError {
     /// pair only primes the signal estimate (so no pair spans the pause, and a scene that moved
     /// meanwhile does not fail the motion check). No credited byte is lost.
     BufferFull { available: usize, cap: usize },
+    /// The frame ledger could not record or sync the frame's digest. The frame was not used,
+    /// the pending first frame is dropped and the next pair only primes. A file ledger refuses
+    /// every later call after a failed write: open a new generator on it.
+    Ledger(LedgerError),
 }
 
 impl std::fmt::Display for FeedError {
@@ -413,6 +418,8 @@ pub struct Generator {
     pending: Option<RawFrame>,
     /// Hash of every frame seen in this session (8 bytes per frame).
     seen: HashSet<u64>,
+    /// Digests of every frame fed on this device ([`crate::ledger`]).
+    ledger: Box<dyn FrameLedger>,
     /// The last pair whose frames were valid (passed or failed the pair checks), interleaved
     /// `(v0, v1)` per clean pixel. A signal estimate only when `est_ok`.
     prev: Vec<u16>,
@@ -448,7 +455,19 @@ enum BlockOutcome {
 }
 
 impl Generator {
+    /// A generator whose frame ledger lives only as long as it does ([`MemoryLedger`]): it
+    /// refuses a frame fed twice in this session, not one fed in an earlier session. A device
+    /// uses [`Generator::with_ledger`] with a ledger that persists.
     pub fn new(cal: Calibration, cfg: Config) -> Result<Self, ConfigError> {
+        Self::with_ledger(cal, cfg, Box::new(MemoryLedger::default()))
+    }
+
+    /// A generator that checks and records every frame in `ledger` (review doc 12, D1).
+    pub fn with_ledger(
+        cal: Calibration,
+        cfg: Config,
+        ledger: Box<dyn FrameLedger>,
+    ) -> Result<Self, ConfigError> {
         if !(2..=16).contains(&cfg.symbol_bits) {
             return Err(ConfigError::Invalid("symbol_bits must be 2..=16"));
         }
@@ -572,6 +591,7 @@ impl Generator {
             h_cache: HashMap::new(),
             pending: None,
             seen: HashSet::new(),
+            ledger,
             has_prev: false,
             est_ok: false,
             block: Block {
@@ -638,6 +658,29 @@ impl Generator {
                 kind: DuplicateKind::Exact,
             });
             return Ok(0);
+        }
+        // The frame ledger: refuse a frame fed before on this device; record this one, and make
+        // both frames of a pair durable before any byte is made from them.
+        let digest = frame_digest(&frame, self.cal.clean);
+        if self.ledger.contains(&digest) {
+            self.frame_failure(HealthEvent::DuplicateFrame {
+                frame: fno,
+                kind: DuplicateKind::Replayed,
+            });
+            return Ok(0);
+        }
+        let completes = self.pending.is_some();
+        let durable = self.ledger.record(&digest).and_then(|()| {
+            if completes {
+                self.ledger.sync()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = durable {
+            self.pending = None;
+            self.est_ok = false;
+            return Err(FeedError::Ledger(e));
         }
         match self.pending.take() {
             None => self.pending = Some(frame),
@@ -2406,5 +2449,84 @@ mod tests {
         assert_eq!(r.failures, 0, "{:?}", gen.drain_events());
         // Every credited byte is either read or still available.
         assert_eq!((read + gen.available()) as u64, r.total_m / 8);
+    }
+
+    /// A ledger shared between generators (a stand-in for the device's file), whose sync can be
+    /// made to fail.
+    #[derive(Clone, Default)]
+    struct SharedLedger {
+        seen: std::sync::Arc<std::sync::Mutex<(HashSet<crate::FrameDigest>, usize, bool)>>,
+    }
+
+    impl FrameLedger for SharedLedger {
+        fn contains(&self, d: &crate::FrameDigest) -> bool {
+            self.seen.lock().unwrap().0.contains(d)
+        }
+        fn record(&mut self, d: &crate::FrameDigest) -> Result<(), LedgerError> {
+            self.seen.lock().unwrap().0.insert(*d);
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<(), LedgerError> {
+            let mut g = self.seen.lock().unwrap();
+            g.1 += 1;
+            if g.2 {
+                Err(LedgerError("disk full".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Review doc 12, D1: frames fed to an earlier generator on the same ledger are refused
+    /// (a hard `Replayed` failure, no bytes), and no byte is made from a pair whose digests
+    /// were not synced.
+    #[test]
+    fn frames_from_an_earlier_session_are_refused() {
+        let (sensor, cal) = fixture();
+        let ledger = SharedLedger::default();
+        let mut rng = Rng::new(17);
+        let frames: Vec<RawFrame> = (0..12).map(|_| sensor.frame(1000.0, &mut rng)).collect();
+        let mut first =
+            Generator::with_ledger(cal.clone(), Config::default(), Box::new(ledger.clone()))
+                .unwrap();
+        for f in &frames {
+            first.feed(f.clone()).unwrap();
+        }
+        assert!(first.available() > 0);
+        assert_eq!(ledger.seen.lock().unwrap().1, 6, "one sync per pair");
+        drop(first);
+
+        let mut second =
+            Generator::with_ledger(cal.clone(), Config::default(), Box::new(ledger.clone()))
+                .unwrap();
+        for f in &frames {
+            assert_eq!(second.feed(f.clone()), Ok(0));
+        }
+        let ev = second.drain_events();
+        let replays = ev
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    HealthEvent::DuplicateFrame {
+                        kind: DuplicateKind::Replayed,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(replays, frames.len());
+        assert_eq!((second.available(), second.report().failures), (0, 12));
+
+        // A failed sync: the pair is not processed and the error says why.
+        ledger.seen.lock().unwrap().2 = true;
+        let mut third =
+            Generator::with_ledger(cal, Config::default(), Box::new(ledger.clone())).unwrap();
+        third.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+        assert!(matches!(
+            third.feed(sensor.frame(1000.0, &mut rng)),
+            Err(FeedError::Ledger(_))
+        ));
+        assert_eq!((third.available(), third.report().pairs), (0, 0));
     }
 }

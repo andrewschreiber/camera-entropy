@@ -503,6 +503,9 @@ pub enum DuplicateKind {
     /// `gross`: `|corr|` reached the hard limit (a reuse of most of the band); otherwise the
     /// pair is dropped and counted.
     Correlated { band: usize, corr: f64, gross: bool },
+    /// The frame's ledger digest is in the frame ledger: it was fed before, in this session or
+    /// an earlier one on this device (review doc 12, D1; [`crate::ledger`]). Hard.
+    Replayed,
 }
 
 /// A health-test failure. Every failure drops the block it touches.
