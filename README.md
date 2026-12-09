@@ -291,7 +291,7 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
 ## Open issues
 
 - **I did not run this crate on real iPhone frames.** Only synthetic frames went through it. The
-  next step is to calibrate it with the `tools/otp-entropy` run directories.
+  next step is to calibrate it with the `tools/otp-entropy` run directories (the author's unpublished probe data).
 - **No hardware carry-less multiply.** Safe Rust cannot call `vmull_p64` / `pclmulqdq`, because
   target-feature intrinsics need an `unsafe` call at the boundary. The extractor is software
   only.
