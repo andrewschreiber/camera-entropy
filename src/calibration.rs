@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Per-device calibration from a burst of frames at several brightness levels.
 //!
 //! The routine (all on disjoint frame pairs, so fixed-pattern noise cancels):

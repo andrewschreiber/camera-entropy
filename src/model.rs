@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Physics model: min-entropy of one symbol from photon shot noise alone.
 //!
 //! A pixel at mean signal `S` DN above black, with conversion gain `g` DN/e⁻, collects

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Seeded Toeplitz-hash randomness extractor over GF(2).
 //!
 //! For an `n`-bit input `x` and an `(n + m - 1)`-bit seed `s`, output bit `i` is

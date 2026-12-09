@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Raw Bayer frames as the camera delivers them.
 
 use zeroize::Zeroize;

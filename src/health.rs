@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Health tests and their typed failure events.
 //!
 //! - SP 800-90B §4.4.1 repetition count test: cutoff `C = 1 + ceil(20 / H)` (alpha = 2^-20).

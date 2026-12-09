@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Camera-noise true random number generator for Vernam pads (SPEC-v0 §4).
 //!
 //! Pipeline: raw Bayer frames ([`RawFrame`]) → per-device [`Calibration`] (clean planes,
