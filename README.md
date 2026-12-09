@@ -122,6 +122,8 @@ The phone throughput is not measured.
 - the health trips on duplicate, replayed (older than 16 frames), half-reused, stuck,
   dithered, constant-variance and mismatched-setting frames, and the loss of grade 0;
 - regression: frames that are 75 % dark get no more credit than their lit pixels carry;
+- regression (review doc 12, D2): a light that dims between pairs is not credited at the old
+  level, and the coupling charge keeps the average-case criterion `G <= 1` by exact enumeration;
 - the fixed seed's test vector (first and last 32 bytes, SHA-256 of the 262,144-byte stream).
 
 The `synth` feature exposes the synthetic sensor (`synth::Sensor`, `synth::Rng`).
@@ -136,9 +138,14 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
 2. **"h per symbol from the live model":**
    - Shot noise only (lit sensor), with the worst case over the grid offset.
    - Evaluated at the lower edge of the 1/8-octave bin of each pixel's signal lower bound. The
-     bound comes from the previous pair. The credit still depends on the credited samples
-     through the measured gain (next item), which can only lower it (corrected 2026-12-09:
-     this said the credit "never depends on the credited samples").
+     bound is the lower of the previous pair's and the current pair's own (both at z = 3;
+     added 2026-12-09, review doc 12 D2: with the previous pair's alone, a light that dimmed
+     between the pairs was credited at the old level). A symbol whose bin the current bound set
+     loses 0.5 bit (`COUPLING_CHARGE_BITS`), because the current sum and the credited
+     difference share the lattice parity; SPEC §4 "Two signal bounds" gives the criterion and
+     the enumeration. The credit also depends on the credited samples through the measured
+     gain (next item), which can only lower it (corrected 2026-12-09: this said the credit
+     "never depends on the credited samples").
      Each pixel's true signal is below its bound with probability about 0.13 % (z = 3). Those
      few pixels are credited at most a few bins high. I count this as covered by the safety
      factor, not as a formal bound.

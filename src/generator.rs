@@ -1,10 +1,14 @@
 //! The generator: feed raw frames, pull extracted bytes, read the claim.
 //!
 //! Frames pair up in arrival order: `(f0, f1), (f2, f3), ...`, so no frame is used twice.
-//! Each pixel's signal is estimated from the **previous** pair, never from the pair whose
-//! difference it credits. For each pair, every clean, unmasked pixel whose four values are
-//! unclipped, whose estimate's lower bound gives at least `min_symbol_h`, and whose signal did not
-//! move yields one symbol `round((v1 - v0) / step) mod 2^B`. Symbols fill blocks of
+//! Each pixel's signal lower bound is the lower of two: one from the **previous** pair (at
+//! `signal_z`) and one from the **current** pair's own sum (at `current_signal_z`). The second
+//! stops a light that dims between the pairs from being credited at the old level (review doc
+//! 12, D2); a symbol whose credit it sets loses [`COUPLING_CHARGE_BITS`], because the current sum
+//! is not independent of the difference it credits (see [`Generator::credit_bin`]). For each
+//! pair, every clean, unmasked pixel whose four values are unclipped, whose lower bound gives at
+//! least `min_symbol_h`, and whose signal did not move yields one symbol
+//! `round((v1 - v0) / step) mod 2^B`. Symbols fill blocks of
 //! `block_symbols`. Each block is health-tested, credited `k = safety * sum(h_symbol) - leak` bits
 //! of min-entropy from the live shot-noise model (capped by the calibration's assessed bound), and
 //! hashed by a Toeplitz matrix with the fixed public seed ([`toeplitz::fixed_seed`]) to
@@ -58,8 +62,14 @@ pub struct Config {
     pub min_tested_fraction: f64,
     /// Pixels whose signal lower bound gives less than this (bits per symbol) are not used.
     pub min_symbol_h: f64,
-    /// A pixel is credited at its previous-pair signal estimate minus this many standard errors.
+    /// A pixel is credited at its previous-pair signal estimate minus this many standard errors
+    /// ...
     pub signal_z: f64,
+    /// ... or, when lower, at its current-pair estimate minus this many standard errors (a
+    /// symbol credited from this bound loses [`COUPLING_CHARGE_BITS`]). A larger value makes the
+    /// current bound the lower one less often in a still scene, but raises the lowest usable
+    /// signal: at 5 a step-1 sensor at 15 DN (the moto g's level) would give no symbol at all.
+    pub current_signal_z: f64,
     /// Pixels whose estimate plus 5 single-frame sd exceeds this fraction of `white - black` are
     /// not used (clipping and full-well nonlinearity).
     pub saturation_headroom: f64,
@@ -98,6 +108,7 @@ impl Default for Config {
             min_tested_fraction: 0.75,
             min_symbol_h: 0.5,
             signal_z: 3.0,
+            current_signal_z: 3.0,
             saturation_headroom: 0.9,
             motion_z: 5.0,
             max_motion_fraction: 0.01,
@@ -244,6 +255,9 @@ pub struct Report {
 #[derive(Clone, Copy, Default)]
 struct BinAcc {
     n: u32,
+    /// Symbols of this bin whose bin came from the current-pair bound (they lose
+    /// `COUPLING_CHARGE_BITS` each).
+    charged: u32,
     /// Sum of the current pair's `v0 + v1 - 2 black` (the realized signal, for the checks).
     sum_s2: u64,
     sum_d: i64,
@@ -254,6 +268,8 @@ struct Block {
     symbols: Vec<u16>,
     /// Credit bin of each symbol.
     sym_bin: Vec<u8>,
+    /// Whether the symbol's bin came from the current-pair bound (charged).
+    sym_chg: Vec<bool>,
     bins: Vec<BinAcc>,
 }
 
@@ -261,6 +277,7 @@ impl Block {
     fn reset(&mut self) {
         self.symbols.zeroize();
         self.sym_bin.zeroize();
+        self.sym_chg.clear();
         self.bins.iter_mut().for_each(|b| *b = BinAcc::default());
     }
 }
@@ -280,6 +297,23 @@ struct Totals {
 }
 
 const SKIP: u8 = u8::MAX;
+
+/// Bits of model min-entropy a symbol loses when its credit bin came from the current pair's
+/// own sum (the lower of the two bounds, [`Generator::credit_bin`]).
+///
+/// The current sum `v0 + v1` and the credited difference `v1 - v0` are not independent. On the
+/// quantizer's lattice the two have the same parity (`q0 + q1` and `q1 - q0` differ by `2 q0`),
+/// so a credit bin narrow enough to pin the sum pins the low bit of the difference; given the
+/// exact sum, a Gaussian lattice difference loses 1 bit. Shot noise adds a smaller term (given
+/// the electron sum `N`, the difference has variance `N`). Read noise and the grid offsets are
+/// given to the attacker, as in the model. Only a symbol whose bin the current bound set pays,
+/// and a credit bin spans several lattice points above a few hundred DN, so less than the full
+/// bit is needed: by exact enumeration (`coupling_charge_covers_the_current_sum_bound`, and a
+/// wider grid in SPEC-v0 4) 0.5 bit keeps the average-case criterion `G <= 1` on every sensor
+/// and signal tried, with `G` at most about 0.95 away from the dimmest bins (where most
+/// outcomes give no symbol and `G` tends to 1). Without a charge `G` reached 1.085 on an
+/// iPhone 13 mini-like sensor. This is a numerical bound under the model, not a proof.
+pub const COUPLING_CHARGE_BITS: f64 = 0.5;
 
 /// Classes of per-symbol `h` (in units of 1/`H_CLASSES_PER_BIT` bit) for the RCT and APT.
 const H_CLASSES_PER_BIT: f64 = 2.0;
@@ -324,6 +358,9 @@ pub struct Generator {
     bands: Vec<usize>,
     /// Previous pair's `v0 + v1 - 2 * black` -> credit bin, or `SKIP`.
     bin_table: Vec<u8>,
+    /// Current pair's `v0 + v1 - 2 * black` -> bin of its lower bound at `current_signal_z`, or
+    /// `SKIP`.
+    cur_bin_table: Vec<u8>,
     /// Previous pair's `v0 + v1 - 2 * black` -> largest allowed `|s2_now - s2_prev|`.
     motion_thr: Vec<u32>,
     /// Previous pair's `v0 + v1 - 2 * black` -> 1 / model sd of a pair difference.
@@ -387,8 +424,10 @@ impl Generator {
         if !(cfg.safety > 0.0 && cfg.safety <= 1.0) {
             return Err(ConfigError::Invalid("safety must be in (0, 1]"));
         }
-        if !(cfg.signal_z >= 0.0 && cfg.motion_z > 0.0) {
-            return Err(ConfigError::Invalid("signal_z and motion_z out of range"));
+        if !(cfg.signal_z >= 0.0 && cfg.current_signal_z >= 0.0 && cfg.motion_z > 0.0) {
+            return Err(ConfigError::Invalid(
+                "signal_z, current_signal_z and motion_z out of range",
+            ));
         }
         if !(0.0..1.0).contains(&cfg.max_clipped_fraction) {
             return Err(ConfigError::Invalid(
@@ -435,7 +474,8 @@ impl Generator {
                 >= cfg.min_symbol_h;
         }
         let (g, o) = (cal.ptc_slope, cal.ptc_intercept);
-        let (mut bin_table, mut motion_thr, mut inv_sd) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut bin_table, mut cur_bin_table) = (Vec::new(), Vec::new());
+        let (mut motion_thr, mut inv_sd) = (Vec::new(), Vec::new());
         for s2 in 0..=2 * range {
             let s = s2 as f64 / 2.0;
             let var1 = o + g * s;
@@ -448,6 +488,9 @@ impl Generator {
             } else {
                 SKIP
             });
+            // The same from the current pair's own two-frame mean, at `current_signal_z`.
+            let b = model::bin_of(s - cfg.current_signal_z * (var1 / 2.0).sqrt());
+            cur_bin_table.push(if b > 0 && bin_ok[b] { b as u8 } else { SKIP });
             // Two two-frame means differ with sd sqrt(var1); in sum units that is 2 sqrt(var1).
             motion_thr.push((cfg.motion_z * 2.0 * var1.sqrt()).ceil() as u32);
             inv_sd.push((1.0 / (2.0 * var1).max(1e-9).sqrt()) as f32);
@@ -470,6 +513,7 @@ impl Generator {
             clean_idx,
             bands,
             bin_table,
+            cur_bin_table,
             motion_thr,
             inv_sd,
             h_cache: HashMap::new(),
@@ -480,6 +524,7 @@ impl Generator {
             block: Block {
                 symbols: Vec::with_capacity(nb),
                 sym_bin: Vec::with_capacity(nb),
+                sym_chg: Vec::with_capacity(nb),
                 bins: vec![BinAcc::default(); model::NBINS],
             },
             block_id: 0,
@@ -832,25 +877,20 @@ impl Generator {
             if clip(va) || clip(vb) || clip(pa) || clip(pb) {
                 continue;
             }
-            let s2p = pa as i32 + pb as i32 - 2 * black;
-            if s2p < 0 {
-                continue;
-            }
-            let bin = self.bin_table[s2p as usize];
-            if bin == SKIP {
-                continue;
-            }
             let s2c = va as i32 + vb as i32 - 2 * black;
-            if (s2c - s2p).unsigned_abs() > self.motion_thr[s2p as usize] {
+            let s2p = pa as i32 + pb as i32 - 2 * black;
+            let Some((bin, chg)) = self.credit_bin(s2p, s2c) else {
                 continue;
-            }
+            };
             let d = vb as i32 - va as i32;
             let q = (d as f64 * self.inv_step).round() as i32;
             let blk = &mut self.block;
             blk.symbols.push((q as u16) & self.sym_mask);
             blk.sym_bin.push(bin);
+            blk.sym_chg.push(chg);
             let acc = &mut blk.bins[bin as usize];
             acc.n += 1;
+            acc.charged += chg as u32;
             acc.sum_s2 += s2c.max(0) as u64;
             acc.sum_d += d as i64;
             acc.sum_d2 += (d as i64 * d as i64) as u64;
@@ -865,6 +905,50 @@ impl Generator {
             self.rollback(snap);
         }
         self.store_prev(a, b);
+    }
+
+    /// The credit bin of a pixel from the previous pair's sum `s2p` and the current pair's sum
+    /// `s2c` (both `v0 + v1 - 2 black`), and whether the current-pair bound set it; `None`:
+    /// the pixel gives no symbol (dim, saturated, or moved).
+    ///
+    /// The bin is the lower of the previous-pair bound (independent of the current pair) and
+    /// the current-pair bound. The previous-pair bound alone let a light that dims between the
+    /// pairs be credited at the old level: the motion check passes a drop of up to `motion_z`
+    /// single-frame sd, so the current mean could sit about 3.2 sd below the old one with 0.5 %
+    /// of the pixels flagged, and on the iPhone 13 mini 90 % of the pixels could drop from 200
+    /// DN to 0 while credited at about 56 DN (review doc 12, D2). With the current-pair bound a
+    /// pixel is credited at most at its current mean minus `current_signal_z` sd, so such a
+    /// pixel is skipped.
+    ///
+    /// Coupling. The current-pair bound reads the same two frames as the symbol, so the credit
+    /// is no longer independent of the credited difference. The current bound can only lower
+    /// the bin, and a symbol whose bin it set loses [`COUPLING_CHARGE_BITS`]; when the previous
+    /// bound is the lower (about half the pixels of a still scene at `current_signal_z =
+    /// signal_z`) the symbol is not charged. The criterion: for a pixel whose true signal is at
+    /// least the previous-pair bound, `G = P(no symbol) + sum_c max_x P(symbol = x, credit c)
+    /// 2^h(c) <= 1` over the credit outcomes `c`, i.e. `E[2^(h(c) - H_min(symbol | c))] <= 1`.
+    /// Pixels are independent, so `E[2^(k - H_min(X | credit pattern))] <= 1` for the block,
+    /// which is what the second-moment bound in [`toeplitz`] needs (by Jensen, `E_s[Delta^2] <=
+    /// E_c[2^(m(c) - H_2(X | c))] / 4` when the pattern is given to the attacker).
+    /// `coupling_charge_covers_the_current_sum_bound` checks `G <= 1` by exact enumeration. A
+    /// pixel whose current bound is itself wrong (true signal below it, about 0.13 % at z = 3)
+    /// is the same accepted exception as for the previous-pair bound (crate README note 2).
+    fn credit_bin(&self, s2p: i32, s2c: i32) -> Option<(u8, bool)> {
+        if s2p < 0 || s2c < 0 {
+            return None;
+        }
+        let bin_p = self.bin_table[s2p as usize];
+        if bin_p == SKIP || (s2c - s2p).unsigned_abs() > self.motion_thr[s2p as usize] {
+            return None;
+        }
+        let bin_c = self.cur_bin_table[(s2c as usize).min(self.cur_bin_table.len() - 1)];
+        if bin_c == SKIP {
+            None
+        } else if bin_c < bin_p {
+            Some((bin_c, true))
+        } else {
+            Some((bin_p, false))
+        }
     }
 
     /// Model `h` of bin `bin` at gain `g_cal * gi / 64`.
@@ -913,10 +997,13 @@ impl Generator {
             1.0
         };
         let (gi_lo, gi_hi) = ((64.0 * ratio).floor() as u32, (64.0 * ratio).ceil() as u32);
+        // A symbol whose bin came from the current-pair bound is credited
+        // `COUPLING_CHARGE_BITS` less (`credit_bin`).
+        let charged_h = |h: f64| (h - COUPLING_CHARGE_BITS).max(0.0);
         let mut h_of = [0f64; model::NBINS];
         let (mut k_raw, mut k_tested) = (0.0, 0.0);
-        let counts: Vec<u32> = self.block.bins.iter().map(|a| a.n).collect();
-        for (b, (&n, h_b)) in counts.iter().zip(h_of.iter_mut()).enumerate() {
+        let counts: Vec<(u32, u32)> = self.block.bins.iter().map(|a| (a.n, a.charged)).collect();
+        for (b, (&(n, chg), h_b)) in counts.iter().zip(h_of.iter_mut()).enumerate() {
             if n == 0 {
                 continue;
             }
@@ -926,9 +1013,10 @@ impl Generator {
                 .min(self.h_at(b, gi_hi.max(1)))
                 .min(self.cal.h_bound);
             *h_b = h;
-            k_raw += n as f64 * h;
+            let credit = (n - chg) as f64 * h + chg as f64 * charged_h(h);
+            k_raw += credit;
             if n as usize >= self.cfg.min_bin_count {
-                k_tested += n as f64 * h;
+                k_tested += credit;
             }
         }
         if k_raw > 0.0 && k_tested < self.cfg.min_tested_fraction * k_raw {
@@ -943,15 +1031,14 @@ impl Generator {
         let class_of = |h: f64| (h * H_CLASSES_PER_BIT).floor().max(0.0) as usize;
         let nclass = class_of(16.0) + 1;
         let mut class_h = vec![f64::INFINITY; nclass];
-        for (b, &h) in h_of.iter().enumerate() {
-            if self.block.bins[b].n > 0 {
-                let c = class_of(h).min(nclass - 1);
-                class_h[c] = class_h[c].min(h);
-            }
-        }
         let mut seqs: Vec<Vec<u16>> = vec![Vec::new(); nclass];
-        for (&s, &b) in self.block.symbols.iter().zip(&self.block.sym_bin) {
-            seqs[class_of(h_of[b as usize]).min(nclass - 1)].push(s);
+        let blk = &self.block;
+        for ((&s, &b), &chg) in blk.symbols.iter().zip(&blk.sym_bin).zip(&blk.sym_chg) {
+            let h = h_of[b as usize];
+            let h = if chg { charged_h(h) } else { h };
+            let c = class_of(h).min(nclass - 1);
+            class_h[c] = class_h[c].min(h);
+            seqs[c].push(s);
         }
         let n_other = fails.len();
         // Upper bound on this block's 90B false-alarm chance (health::AlarmTally).
@@ -1966,5 +2053,192 @@ mod tests {
         );
         // A unit normal exceeds 4 with probability 6.3e-5 (1.3 expected here).
         assert!(beyond_4 <= 6, "{beyond_4} of {blocks} beyond 4 se");
+    }
+
+    /// Frames from `sensor` where each pixel's signal is `bright` where `lit(x)` and `dim`
+    /// elsewhere (vignette off).
+    fn two_level_frame(
+        sensor: &crate::synth::Sensor,
+        lit: impl Fn(usize) -> bool,
+        bright: f64,
+        dim: f64,
+        rng: &mut Rng,
+    ) -> RawFrame {
+        let w = sensor.width as usize;
+        let b = sensor.frame(bright, rng);
+        let mut f = sensor.frame(dim, rng);
+        for (i, v) in f.samples.iter_mut().enumerate() {
+            if lit(i % w) {
+                *v = b.samples[i];
+            }
+        }
+        f
+    }
+
+    /// Regression (review doc 12, D2): a light that dims between pairs was credited at the
+    /// previous pair's level. Sensor with read noise like the iPhone 13 mini's (about 31 DN, o
+    /// near 1000 DN^2); 90 % of the pixels drop from 120 DN to 0 between pair 2 and pair 3,
+    /// which stays under the motion check (about 0.4 % of pixels flagged). Before the fix the
+    /// blocks pair 3 completed were credited 43,975 model bits against a ceiling of 33,638 (the
+    /// dimmed pixels at the 27 DN bound, about 1.7 bits each, against 0 bits; checked on
+    /// `304be86`). Now a dimmed pixel
+    /// is skipped by the current-pair bound.
+    #[test]
+    fn dimming_between_pairs_is_not_over_credited() {
+        let mut sensor = crate::synth::Sensor::iphone17_like(384, 256);
+        sensor.read_e = 4.0;
+        let mut rng = Rng::new(0xD1);
+        let levels: Vec<Vec<RawFrame>> = [150.0, 400.0, 1000.0, 2500.0]
+            .iter()
+            .map(|&s| (0..8).map(|_| sensor.frame(s, &mut rng)).collect())
+            .collect();
+        let cal = crate::calibrate(&levels, &crate::CalConfig::default()).unwrap();
+        sensor.vignette = 0.0;
+        let lit = |x: usize| (x / 2) % 10 == 0;
+        let (bright, dim) = (2500.0, 120.0);
+        let mut gen = Generator::new(cal.clone(), Config::default()).unwrap();
+        for _ in 0..4 {
+            gen.feed(two_level_frame(&sensor, lit, bright, dim, &mut rng))
+                .unwrap();
+        }
+        let before = gen.report();
+        assert!(before.blocks_passed > 0, "{before:?}");
+        for _ in 0..2 {
+            gen.feed(two_level_frame(&sensor, lit, bright, 0.0, &mut rng))
+                .unwrap();
+        }
+        let after = gen.report();
+        let ev = gen.drain_events();
+        assert!(
+            !has(&ev, |e| matches!(e, HealthEvent::SceneChange { .. })),
+            "the drop must pass the motion check: {ev:?}"
+        );
+        // Model bits credited by the blocks pair 3 completed (k before the safety factor and
+        // the leak deduction).
+        let blocks = after.blocks_passed - before.blocks_passed;
+        let leak = gen.leak_bits;
+        let k_model = (after.total_k - before.total_k + leak * blocks as f64) / gen.cfg.safety;
+        // Those blocks hold at most 4095 symbols carried from pair 2 plus pair 3's lit pixels
+        // with any entropy; the dimmed pixels carry none. None has more than the lit level's.
+        let red = sensor.cfa.phase_of(crate::frame::Plane::R);
+        let (w, h) = (sensor.width as usize, sensor.height as usize);
+        let lit_red = (0..w * h)
+            .filter(|&i| 2 * ((i / w) % 2) + (i % w) % 2 == red && lit(i % w))
+            .count();
+        let h_max = model::h_diff(bright, cal.ptc_slope, cal.gain_step, 8);
+        let ceiling = (gen.cfg.block_symbols - 1 + lit_red) as f64 * h_max;
+        assert!(
+            k_model <= ceiling,
+            "pair 3 credited {k_model} model bits; its blocks carry at most {ceiling}"
+        );
+        // The bound itself: a pixel that was at 120 DN and now reads near 0 gets no symbol.
+        let b2 = 2 * cal.black_level as i32;
+        let s2p = (2.0 * dim) as i32;
+        assert!(gen.credit_bin(s2p, 0).is_none());
+        assert!(gen.credit_bin(s2p, 20).is_none());
+        let _ = b2;
+        // A still pixel keeps the previous-pair bin, uncharged.
+        let s2 = 2 * 1000;
+        assert_eq!(
+            gen.credit_bin(s2, s2),
+            Some((gen.bin_table[s2 as usize], false))
+        );
+    }
+
+    /// Distribution of `q = round((mu + g K) / step)`, `K ~ Poisson(lam)`: `(q_min, pmf)`.
+    fn q_pmf(lam: f64, mu: f64, g: f64, step: f64) -> (i64, Vec<f64>) {
+        let spread = 12.0 * lam.sqrt() + 12.0;
+        let (k_lo, k_hi) = ((lam - spread).max(0.0) as u64, (lam + spread) as u64);
+        let q_of = |k: u64| ((mu + g * k as f64) / step).round() as i64;
+        let q_lo = q_of(k_lo);
+        let mut pmf = vec![0.0; (q_of(k_hi) - q_lo + 1) as usize];
+        for k in k_lo..=k_hi {
+            let lp = k as f64 * lam.ln() - lam - model::ln_gamma(k as f64 + 1.0);
+            pmf[(q_of(k) - q_lo) as usize] += lp.exp();
+        }
+        let total: f64 = pmf.iter().sum();
+        pmf.iter_mut().for_each(|p| *p /= total);
+        (q_lo, pmf)
+    }
+
+    /// The coupling charge (review doc 12, D2). By exact enumeration over a pixel's two current
+    /// frames (Poisson shot noise; read noise and the grid offsets known to the attacker, as in
+    /// the model), for true signals from the previous-pair bound up to 2x above it:
+    /// `G = P(no symbol) + sum_c max_x P(symbol = x, credit c) 2^h(c) <= 1` over the credit
+    /// outcomes of `credit_bin`, with `h(c)` the model at the bin less `COUPLING_CHARGE_BITS`
+    /// when the current-pair bound set it. Sensors: the synthetic one, iPhone 13 mini-like,
+    /// and two step-1 sensors. Without the charge `G` reaches about 1.085 on the iPhone-like
+    /// sensor (the parity of the sum pins the difference's low bit where bins are narrow).
+    /// With it, `G` exceeds 1 by at most about 2e-6 on this grid (synthetic sensor, true signal
+    /// 2x the bound, credited only when the current sum falls back into the motion window):
+    /// about 3e-6 bit per pixel, 0.01 bit per 4096-symbol block. The test allows 1e-5.
+    #[test]
+    fn coupling_charge_covers_the_current_sum_bound() {
+        let (_, base) = fixture();
+        let mut worst: f64 = 0.0;
+        for &(g, step, o) in &[
+            (7.788, 14.3, 213.0),
+            (17.7, 14.27, 1060.0),
+            (2.0, 1.0, 4.0),
+            (4.0, 1.0, 12.0),
+        ] {
+            let mut cal = base.clone();
+            (cal.ptc_slope, cal.gain_step, cal.ptc_intercept, cal.h_bound) = (g, step, o, 16.0);
+            let mut gen = Generator::new(cal, Config::default()).unwrap();
+            for &s_prev in &[40.0, 90.0, 200.0, 600.0, 1500.0] {
+                let s2p = (2.0 * s_prev) as i32;
+                let bp = gen.bin_table[s2p as usize];
+                if bp == SKIP {
+                    continue;
+                }
+                let s_lo = model::bin_lo(bp as usize);
+                for &mult in &[1.0, 1.3, 2.0] {
+                    let lam = mult * s_lo / g;
+                    for ja in 0..4 {
+                        for jb in 0..4 {
+                            let (la, fa) = q_pmf(lam, step * ja as f64 / 4.0, g, step);
+                            let (lb, fb) = q_pmf(lam, step * jb as f64 / 4.0, g, step);
+                            // (bin, charged) -> P(symbol = x, outcome) for x in 0..256.
+                            let mut joint: HashMap<(u8, bool), Vec<f64>> = HashMap::new();
+                            let mut p_none = 0.0;
+                            for (i, &pa) in fa.iter().enumerate() {
+                                for (j, &pb) in fb.iter().enumerate() {
+                                    let (qa, qb) = (la + i as i64, lb + j as i64);
+                                    let s2c = (step * (qa + qb) as f64).round() as i32;
+                                    match gen.credit_bin(s2p, s2c) {
+                                        None => p_none += pa * pb,
+                                        Some(c) => {
+                                            let x = ((qb - qa) & 0xff) as usize;
+                                            joint.entry(c).or_insert_with(|| vec![0.0; 256])[x] +=
+                                                pa * pb;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut big_g = p_none;
+                            for ((b, chg), px) in joint {
+                                let h = gen.h_at(b as usize, 64).min(16.0);
+                                let h = if chg {
+                                    (h - COUPLING_CHARGE_BITS).max(0.0)
+                                } else {
+                                    h
+                                };
+                                big_g += px.iter().cloned().fold(0.0, f64::max) * h.exp2();
+                            }
+                            worst = worst.max(big_g);
+                            assert!(
+                                big_g <= 1.0 + 1e-5,
+                                "G = {big_g} at g {g}, step {step}, o {o}, S_prev {s_prev}, \
+                                 lam {lam}, offsets {ja}/4 {jb}/4"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            worst > 0.5,
+            "the grid must exercise credited outcomes ({worst})"
+        );
     }
 }
