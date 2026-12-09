@@ -91,6 +91,10 @@ pub struct Config {
     pub comb_tolerance: f64,
     /// Halt after this many consecutive failures.
     pub max_consecutive_failures: u32,
+    /// Most output bytes held unread. `feed` refuses a frame with `FeedError::BufferFull` while
+    /// one more pair could take the buffer past this (review doc 12, D5: iOS killed a harness
+    /// holding about 1 GiB).
+    pub max_buffered_bytes: usize,
 }
 
 impl Default for Config {
@@ -118,9 +122,13 @@ impl Default for Config {
             reuse_min_corr: 0.1,
             comb_tolerance: 0.05,
             max_consecutive_failures: 16,
+            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
         }
     }
 }
+
+/// Default [`Config::max_buffered_bytes`]: 64 MiB.
+pub const DEFAULT_MAX_BUFFERED_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfigError {
@@ -150,6 +158,11 @@ pub enum FeedError {
     /// Too many consecutive health failures; call [`Generator::reset_halt`] after fixing the
     /// capture (e.g. re-run calibration).
     Halted,
+    /// The output buffer is full: read bytes, then feed again. The frame was not used and
+    /// nothing changed except that the pending first frame of a pair is dropped and the next
+    /// pair only primes the signal estimate (so no pair spans the pause, and a scene that moved
+    /// meanwhile does not fail the motion check). No credited byte is lost.
+    BufferFull { available: usize, cap: usize },
 }
 
 impl std::fmt::Display for FeedError {
@@ -394,6 +407,8 @@ pub struct Generator {
     inv_step: f64,
     sym_mask: u16,
     leak_bits: f64,
+    /// Most bytes one pair can add to `out` (every clean pixel a symbol, plus a partial block).
+    max_pair_bytes: usize,
     h_cache: HashMap<(usize, u32), f64>,
     pending: Option<RawFrame>,
     /// Hash of every frame seen in this session (8 bytes per frame).
@@ -527,6 +542,14 @@ impl Generator {
         }
         let nb = cfg.block_symbols;
         let n_bits = nb * cfg.symbol_bits as usize;
+        // m < n bits per block, at most one block per symbol_bits-sized symbol: a pair adds at
+        // most (clean pixels + one carried partial block) symbols' worth of bits.
+        let max_pair_bytes = ((clean_idx.len() + nb) * cfg.symbol_bits as usize).div_ceil(8) + 8;
+        if cfg.max_buffered_bytes < max_pair_bytes {
+            return Err(ConfigError::Invalid(
+                "max_buffered_bytes is below what one frame pair can add",
+            ));
+        }
         Ok(Generator {
             inv_step: 1.0 / cal.gain_step,
             sym_mask: if cfg.symbol_bits == 16 {
@@ -537,6 +560,7 @@ impl Generator {
             // The claim reveals m (one of at most n + 1 values; the published k is a function of
             // it) and that the block passed; the next pair's checks reveal one more outcome about
             // the block's pair (`next_pair_leak_bits`).
+            max_pair_bytes,
             leak_bits: ((n_bits + 1) as f64).log2().ceil() + 1.0 + next_pair_leak_bits(bands.len()),
             prev: vec![0; 2 * clean_idx.len()],
             clean_idx,
@@ -592,6 +616,14 @@ impl Generator {
     pub fn feed(&mut self, frame: RawFrame) -> Result<usize, FeedError> {
         if self.halted {
             return Err(FeedError::Halted);
+        }
+        if self.out.len() + self.max_pair_bytes > self.cfg.max_buffered_bytes {
+            self.pending = None;
+            self.est_ok = false;
+            return Err(FeedError::BufferFull {
+                available: self.out.len(),
+                cap: self.cfg.max_buffered_bytes,
+            });
         }
         let before = self.out.len();
         self.frames += 1;
@@ -2329,5 +2361,50 @@ mod tests {
             (gen.prev[0], gen.prev[1]),
             (a.samples[first], b.samples[first])
         );
+    }
+
+    /// Review doc 12, D5: the output buffer has a cap. A full buffer refuses frames with
+    /// `BufferFull` and loses no credited byte; after a read, feeding resumes.
+    #[test]
+    fn full_buffer_refuses_frames_and_loses_nothing() {
+        let (sensor, cal) = fixture();
+        let probe = Generator::new(cal.clone(), Config::default()).unwrap();
+        let cap = 3 * probe.max_pair_bytes;
+        let small = Config {
+            max_buffered_bytes: probe.max_pair_bytes - 1,
+            ..Config::default()
+        };
+        assert!(matches!(
+            Generator::new(cal.clone(), small),
+            Err(ConfigError::Invalid(_))
+        ));
+        let cfg = Config {
+            max_buffered_bytes: cap,
+            ..Config::default()
+        };
+        let mut gen = Generator::new(cal, cfg).unwrap();
+        let mut rng = Rng::new(5);
+        let (mut read, mut refused) = (0usize, 0);
+        let mut buf = vec![0u8; cap];
+        for i in 0..40 {
+            match gen.feed(sensor.frame(1000.0, &mut rng)) {
+                Ok(_) => {}
+                Err(FeedError::BufferFull { available, cap: c }) => {
+                    assert_eq!(c, cap);
+                    assert!(available <= cap && available == gen.available());
+                    refused += 1;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+            assert!(gen.available() <= cap);
+            if i == 30 {
+                read += gen.read(&mut buf);
+            }
+        }
+        let r = gen.report();
+        assert!(refused > 0, "{r:?}");
+        assert_eq!(r.failures, 0, "{:?}", gen.drain_events());
+        // Every credited byte is either read or still available.
+        assert_eq!((read + gen.available()) as u64, r.total_m / 8);
     }
 }
