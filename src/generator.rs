@@ -96,6 +96,12 @@ pub struct Config {
     /// one more pair could take the buffer past this (review doc 12, D5: iOS killed a harness
     /// holding about 1 GiB).
     pub max_buffered_bytes: usize,
+    /// Publish per-bin evidence in failed-block events (`bins`, and `BinFano` / `SignalTooLow`
+    /// signals and counts). Off by default: a later pair's bins come from this pair's sums, so
+    /// the evidence would be an uncharged channel about credited data (review doc 12, D3; SPEC
+    /// §4 "What a block publishes"). Turn it on only for diagnostic captures whose pads are not
+    /// used.
+    pub bin_evidence: bool,
 }
 
 impl Default for Config {
@@ -124,6 +130,7 @@ impl Default for Config {
             comb_tolerance: 0.05,
             max_consecutive_failures: 16,
             max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
+            bin_evidence: false,
         }
     }
 }
@@ -345,6 +352,43 @@ fn next_pair_leak_bits(bands: usize) -> f64 {
 /// independent, so a block's `E[2^(k - H_min)]` is at most `G^n`; 1 bit covers it while
 /// `n log2 G <= 1`, i.e. `G <= 1 + 1.7e-4` at 4096 symbols. The test checks exactly that.
 pub const COUPLING_SLACK_BITS: f64 = 1.0;
+
+/// Later blocks whose outcome (`m`, pass/fail) every block is charged for (review doc 12, D3).
+/// Pair P+1's bins come from pair P's sums, so the `m` and pass/fail of a P+1 block that holds
+/// pixels of a P block B depend on B's sums, and through the sum-difference coupling on B's
+/// credited differences. Blocks follow raster order, so the P+1 blocks over B's pixels are the
+/// one that starts in B's span and the one before it; a block that spans a pair boundary has
+/// pixels in two pairs, so up to 4. More than 4 happens only when the later pair credits more
+/// than a block of symbols beyond B's count in one span: not charged (SPEC §4).
+pub const LATER_BLOCKS_CHARGED: f64 = 4.0;
+
+/// Without `Config::bin_evidence`, a failed block publishes no per-bin data: `bins` empty,
+/// `BinFano` and `SignalTooLow` without signal, count or variance, and at most one `BinFano`.
+fn redact_bin_evidence(fails: Vec<HealthEvent>) -> Vec<HealthEvent> {
+    let mut out: Vec<HealthEvent> = Vec::with_capacity(fails.len());
+    for mut e in fails {
+        match &mut e {
+            HealthEvent::PtcSlope { bins, .. } | HealthEvent::Fano { bins, .. } => bins.clear(),
+            HealthEvent::BinFano {
+                signal_dn,
+                factor,
+                n,
+                var,
+                predicted,
+                ..
+            } => {
+                if out.iter().any(|o| matches!(o, HealthEvent::BinFano { .. })) {
+                    continue;
+                }
+                (*signal_dn, *factor, *n, *var, *predicted) = (0.0, 0.0, 0, 0.0, 0.0);
+            }
+            HealthEvent::SignalTooLow { signal_dn, .. } => *signal_dn = 0.0,
+            _ => {}
+        }
+        out.push(e);
+    }
+    out
+}
 
 fn on_grid(x: f64, per_unit: f64) -> f64 {
     (x * per_unit).round() / per_unit
@@ -585,11 +629,11 @@ impl Generator {
                 (1u16 << cfg.symbol_bits) - 1
             },
             // The claim reveals m (one of at most n + 1 values; the published k is a function of
-            // it) and that the block passed; the next pair's checks reveal one more outcome about
-            // the block's pair (`next_pair_leak_bits`).
+            // it) and that the block passed; so do up to 4 later blocks over its pixels, whose
+            // bins came from its sums (`LATER_BLOCKS_CHARGED`); the next pair's checks reveal one
+            // more outcome about the block's pair (`next_pair_leak_bits`).
             max_pair_bytes,
-            leak_bits: ((n_bits + 1) as f64).log2().ceil()
-                + 1.0
+            leak_bits: (1.0 + LATER_BLOCKS_CHARGED) * (((n_bits + 1) as f64).log2().ceil() + 1.0)
                 + next_pair_leak_bits(bands.len())
                 + COUPLING_SLACK_BITS,
             prev: vec![0; 2 * clean_idx.len()],
@@ -1232,6 +1276,9 @@ impl Generator {
                 )
             });
             self.drops.failed += 1;
+            if !self.cfg.bin_evidence {
+                fails = redact_bin_evidence(fails);
+            }
             self.events.extend(fails);
             self.block.reset();
             self.note_failure(hard);
@@ -1582,7 +1629,7 @@ mod tests {
         assert_eq!((last.delta_log2, last.seed_id), (64, "v1"));
         assert_eq!((r.delta_log2, r.seed_id), (64, "v1"));
         // Shot-noise model at 200..1000 DN gives 3.4..4.4 bits; credited at half, at the signal
-        // lower bound, less the 17-bit leak deduction.
+        // lower bound, less the leak deduction (99 bits here).
         let per_symbol = last.k / 4096.0;
         assert!(
             (1.4..2.2).contains(&per_symbol),
@@ -1748,6 +1795,15 @@ mod tests {
             HealthEvent::AdaptiveProportion { .. }
         )));
         assert!(has(&ev, |e| matches!(e, HealthEvent::Fano { .. })));
+        // No per-bin evidence leaves a failed block by default (review doc 12, D3).
+        assert!(has(
+            &ev,
+            |e| matches!(e, HealthEvent::Fano { bins, .. } if bins.is_empty())
+        ));
+        assert!(!has(
+            &ev,
+            |e| matches!(e, HealthEvent::Fano { bins, .. } if !bins.is_empty())
+        ));
         assert_eq!(g.report().total_m, 0);
 
         // Dither after the digital gain fills the comb.
@@ -2399,7 +2455,10 @@ mod tests {
         // 10 row bands on the fixture: 1 + 2 * 10 * 201 + 1001 = 5022 outcomes, 13 bits; and
         // the coupling slack.
         assert_eq!(gen.bands.len(), 10);
-        assert_eq!(gen.leak_bits, 16.0 + 1.0 + 13.0 + COUPLING_SLACK_BITS);
+        assert_eq!(
+            gen.leak_bits,
+            5.0 * (16.0 + 1.0) + 13.0 + COUPLING_SLACK_BITS
+        );
         let mut rng = Rng::new(31);
         for _ in 0..6 {
             gen.feed(sensor.frame(1000.0, &mut rng)).unwrap();
