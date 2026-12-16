@@ -198,39 +198,6 @@ impl std::fmt::Display for CalError {
 
 impl std::error::Error for CalError {}
 
-fn same_settings(a: &RawFrame, b: &RawFrame) -> Result<(), &'static str> {
-    if a.width != b.width || a.height != b.height {
-        return Err("geometry");
-    }
-    if a.cfa != b.cfa {
-        return Err("cfa");
-    }
-    if a.black_level != b.black_level || a.white_level != b.white_level {
-        return Err("levels");
-    }
-    if a.iso != b.iso {
-        return Err("iso");
-    }
-    if a.exposure_ns != b.exposure_ns {
-        return Err("exposure");
-    }
-    Ok(())
-}
-
-fn pearson(s: &[f64; 6]) -> f64 {
-    let [n, sa, sb, sab, saa, sbb] = *s;
-    if n < 2.0 {
-        return 0.0;
-    }
-    let cov = sab - sa * sb / n;
-    let va = saa - sa * sa / n;
-    let vb = sbb - sb * sb / n;
-    if va <= 0.0 || vb <= 0.0 {
-        return 0.0;
-    }
-    cov / (va * vb).sqrt()
-}
-
 /// Worst |correlation| of pair differences with same-plane neighbours, per phase.
 fn plane_correlations(levels: &[Vec<RawFrame>]) -> [f64; 4] {
     let f0 = &levels[0][0];
@@ -265,7 +232,7 @@ fn plane_correlations(levels: &[Vec<RawFrame>]) -> [f64; 4] {
                             acc[5] += vb * vb;
                         }
                     }
-                    *wst = wst.max(pearson(&acc).abs());
+                    *wst = wst.max(health::pearson(&acc).abs());
                 }
             }
         }
@@ -286,7 +253,9 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
         }
         for f in level {
             f.validate().map_err(CalError::Frame)?;
-            same_settings(f0, f).map_err(CalError::Inconsistent)?;
+            if let Some(field) = f0.settings().mismatch(&f.settings()) {
+                return Err(CalError::Inconsistent(field));
+            }
         }
     }
     let (w, h) = (f0.width as usize, f0.height as usize);
@@ -670,6 +639,18 @@ impl Calibration {
     /// are public.
     pub fn validate(&self) -> Result<(), CalError> {
         self.check().map_err(CalError::Invalid)
+    }
+
+    pub(crate) fn settings(&self) -> frame::Settings {
+        frame::Settings {
+            width: self.width,
+            height: self.height,
+            cfa: self.cfa,
+            black_level: self.black_level,
+            white_level: self.white_level,
+            iso: self.iso,
+            exposure_ns: self.exposure_ns,
+        }
     }
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {

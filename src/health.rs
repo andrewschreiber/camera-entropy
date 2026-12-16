@@ -621,6 +621,22 @@ pub enum HealthEvent {
     },
 }
 
+/// Pearson correlation from the sums `[n, sum a, sum b, sum ab, sum aa, sum bb]`; 0 when
+/// `n < 2` or either variance is not positive.
+pub(crate) fn pearson(s: &[f64; 6]) -> f64 {
+    let [n, sa, sb, sab, saa, sbb] = *s;
+    if n < 2.0 {
+        return 0.0;
+    }
+    let cov = sab - sa * sb / n;
+    let va = saa - sa * sa / n;
+    let vb = sbb - sb * sb / n;
+    if va <= 0.0 || vb <= 0.0 {
+        return 0.0;
+    }
+    cov / (va * vb).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

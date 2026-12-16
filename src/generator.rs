@@ -893,20 +893,10 @@ impl Generator {
     }
 
     fn settings_mismatch(&self, f: &RawFrame) -> Option<&'static str> {
-        let c = &self.cal;
-        if f.validate().is_err() || f.width != c.width || f.height != c.height {
-            Some("geometry")
-        } else if f.cfa != c.cfa {
-            Some("cfa")
-        } else if f.black_level != c.black_level || f.white_level != c.white_level {
-            Some("levels")
-        } else if f.iso != c.iso {
-            Some("iso")
-        } else if f.exposure_ns != c.exposure_ns {
-            Some("exposure")
-        } else {
-            None
+        if f.validate().is_err() {
+            return Some("geometry");
         }
+        self.cal.settings().mismatch(&f.settings())
     }
 
     fn frame_hash(&self, f: &RawFrame) -> u64 {
@@ -1051,7 +1041,7 @@ impl Generator {
             if c[0] < 4.0 {
                 continue;
             }
-            let r = pearson(c);
+            let r = health::pearson(c);
             let thr = self.cfg.reuse_min_corr.max(6.0 / c[0].sqrt());
             p_pair += health::corr_tail(c[0], thr);
             if r.abs() > thr {
@@ -1688,19 +1678,6 @@ fn model_checks(
         p_null: Some(p_null.min(1.0)),
         soft,
     }
-}
-
-fn pearson(s: &[f64; 6]) -> f64 {
-    let [n, sx, sy, sxy, sxx, syy] = *s;
-    if n < 2.0 {
-        return 0.0;
-    }
-    let cov = sxy - sx * sy / n;
-    let (vx, vy) = (sxx - sx * sx / n, syy - sy * sy / n);
-    if vx <= 0.0 || vy <= 0.0 {
-        return 0.0;
-    }
-    cov / (vx * vy).sqrt()
 }
 
 #[cfg(test)]

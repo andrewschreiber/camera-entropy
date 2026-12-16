@@ -110,6 +110,51 @@ impl RawFrame {
     }
 }
 
+/// The capture settings that every frame of a calibration, and every frame fed to a generator
+/// under it, must share.
+pub(crate) struct Settings {
+    pub width: u32,
+    pub height: u32,
+    pub cfa: Cfa,
+    pub black_level: u16,
+    pub white_level: u16,
+    pub iso: u32,
+    pub exposure_ns: u64,
+}
+
+impl Settings {
+    /// The first setting that differs, by name.
+    pub(crate) fn mismatch(&self, o: &Settings) -> Option<&'static str> {
+        if self.width != o.width || self.height != o.height {
+            Some("geometry")
+        } else if self.cfa != o.cfa {
+            Some("cfa")
+        } else if self.black_level != o.black_level || self.white_level != o.white_level {
+            Some("levels")
+        } else if self.iso != o.iso {
+            Some("iso")
+        } else if self.exposure_ns != o.exposure_ns {
+            Some("exposure")
+        } else {
+            None
+        }
+    }
+}
+
+impl RawFrame {
+    pub(crate) fn settings(&self) -> Settings {
+        Settings {
+            width: self.width,
+            height: self.height,
+            cfa: self.cfa,
+            black_level: self.black_level,
+            white_level: self.white_level,
+            iso: self.iso,
+            exposure_ns: self.exposure_ns,
+        }
+    }
+}
+
 /// Largest frame width or height. With it, `width * height` is at most 2^30, which fits a
 /// `usize` on a 32-bit target and a `u32` pixel index.
 pub(crate) const MAX_DIMENSION: u32 = 1 << 15;
