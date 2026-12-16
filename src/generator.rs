@@ -1288,11 +1288,26 @@ impl Generator {
         let class_of = |h: f64| (h * H_CLASSES_PER_BIT).floor().max(0.0) as usize;
         let nclass = class_of(16.0) + 1;
         let mut class_h = vec![f64::INFINITY; nclass];
-        let mut seqs: Vec<Vec<u16>> = vec![Vec::new(); nclass];
         let blk = &self.block;
-        for ((&s, &b), &chg) in blk.symbols.iter().zip(&blk.sym_bin).zip(&blk.sym_chg) {
+        let sym_h = |(&b, &chg): (&u8, &bool)| {
             let h = h_of[b as usize];
-            let h = if chg { charged_h(h) } else { h };
+            if chg {
+                charged_h(h)
+            } else {
+                h
+            }
+        };
+        let mut class_n = vec![0usize; nclass];
+        for h in blk.sym_bin.iter().zip(&blk.sym_chg).map(sym_h) {
+            class_n[class_of(h).min(nclass - 1)] += 1;
+        }
+        // Sized up front: a Vec grown by push frees its old buffers unzeroized.
+        let mut seqs: Vec<Vec<u16>> = class_n.iter().map(|&n| Vec::with_capacity(n)).collect();
+        for (&s, h) in blk
+            .symbols
+            .iter()
+            .zip(blk.sym_bin.iter().zip(&blk.sym_chg).map(sym_h))
+        {
             let c = class_of(h).min(nclass - 1);
             class_h[c] = class_h[c].min(h);
             seqs[c].push(s);
@@ -1379,6 +1394,11 @@ impl Generator {
             }
         }
         let mut y = toeplitz::extract(&self.seed, &x, n, m);
+        reserve_zeroizing(
+            &mut self.out,
+            (self.tot.bit_n as usize + m) / 8,
+            self.cfg.max_buffered_bytes,
+        );
         let t = &mut self.tot;
         for (wi, &word) in y.iter().enumerate() {
             let nb = (m - 64 * wi).min(64) as u32;
@@ -1419,6 +1439,21 @@ impl Drop for Generator {
         self.prev.zeroize();
         self.block.reset();
     }
+}
+
+/// Makes room for `extra` more bytes in `v` so that the pushes after it do not reallocate. A
+/// `Vec` that grows by itself frees its old buffer without zeroizing it, which would leave
+/// output bytes on the heap; here the bytes move to a larger buffer (twice the old capacity,
+/// at most `cap` unless more is needed) and the old one is zeroized.
+fn reserve_zeroizing(v: &mut Vec<u8>, extra: usize, cap: usize) {
+    let need = v.len() + extra;
+    if need <= v.capacity() {
+        return;
+    }
+    let mut grown = Vec::with_capacity(need.max(cap.min(2 * v.capacity())));
+    grown.extend_from_slice(v);
+    // Zeroize for Vec clears the elements and the spare capacity.
+    std::mem::replace(v, grown).zeroize();
 }
 
 /// Start offsets into `clean_idx` of row bands holding at least `min_px` clean pixels each
@@ -1773,6 +1808,22 @@ mod tests {
             ..Config::default()
         };
         assert!(evidence.is_weakened());
+    }
+
+    /// `reserve_zeroizing` keeps the bytes, makes room for the extra ones, and grows
+    /// geometrically up to the cap.
+    #[test]
+    fn output_buffer_grows_by_copy() {
+        let mut v = vec![7u8; 10];
+        reserve_zeroizing(&mut v, 5, 1 << 20);
+        assert_eq!(v, vec![7u8; 10]);
+        assert!(v.capacity() >= 20);
+        let cap = v.capacity();
+        reserve_zeroizing(&mut v, cap - 10, 1 << 20);
+        assert_eq!(v.capacity(), cap);
+        reserve_zeroizing(&mut v, 1 << 21, 1 << 20);
+        assert!(v.capacity() >= 10 + (1 << 21));
+        assert_eq!(v, vec![7u8; 10]);
     }
 
     /// Regression (review): pixels with no shot signal were credited from their own noisy
