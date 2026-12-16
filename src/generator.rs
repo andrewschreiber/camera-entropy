@@ -6,7 +6,7 @@
 //! `signal_z`) and one from the **current** pair's own sum (at `current_signal_z`). The second
 //! stops a light that dims between the pairs from being credited at the old level (review doc
 //! 12, D2); a symbol whose credit it sets loses [`COUPLING_CHARGE_BITS`], because the current sum
-//! is not independent of the difference it credits (see [`Generator::credit_bin`]). For each
+//! is not independent of the difference it credits (see `Generator::credit_bin`). For each
 //! pair, every clean, unmasked pixel whose four values are unclipped, whose lower bound gives at
 //! least `min_symbol_h`, and whose signal did not move yields one symbol
 //! `round((v1 - v0) / step) mod 2^B`. Symbols fill blocks of
@@ -477,7 +477,7 @@ fn on_grid(x: f64, per_unit: f64) -> f64 {
 }
 
 /// Bits of model min-entropy a symbol loses when its credit bin came from the current pair's
-/// own sum (the lower of the two bounds, [`Generator::credit_bin`]).
+/// own sum (the lower of the two bounds, `Generator::credit_bin`).
 ///
 /// The current sum `v0 + v1` and the credited difference `v1 - v0` are not independent. On the
 /// quantizer's lattice the two have the same parity (`q0 + q1` and `q1 - q0` differ by `2 q0`),

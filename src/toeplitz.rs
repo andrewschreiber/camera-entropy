@@ -40,9 +40,9 @@
 //!
 //! # Fast path
 //! [`extract`] cuts the matrix into square Hankel blocks of `min(n, m)` bits and multiplies each
-//! by its slice of `x` with a Karatsuba recursion over carry-less 64-bit words
-//! ([`crate::gf2`]), so a block costs `O(n * m^0.585)` word operations instead of the
-//! `O(n * m)` of the plain matrix product. The tests check it against two references:
+//! by its slice of `x` with a Karatsuba recursion over carry-less 64-bit words (the private
+//! `gf2` module), so a block costs `O(n * m^0.585)` word operations instead of the `O(n * m)`
+//! of the plain matrix product. The tests check it against two references:
 //! word-parallel shift–XOR and a bit-by-bit product.
 
 use sha2::{Digest, Sha256};
@@ -145,8 +145,9 @@ fn mask_tail(v: &mut [u64], bits: usize) {
 /// words with bits past `m` cleared.
 ///
 /// The `m x n` matrix is cut into square Hankel blocks of `r = min(n, m)` bits (rounded up to
-/// whole, evenly halving words); each block is one Karatsuba product ([`crate::gf2`]). The cost
-/// is about `(n m / r^2) * r^1.585` word operations: for `m < n`, linear in `n`.
+/// whole, evenly halving words); each block is one Karatsuba product (the private `gf2`
+/// module). The cost is about `(n m / r^2) * r^1.585` word operations: for `m < n`, linear in
+/// `n`.
 pub fn extract(seed: &[u64], x: &[u64], n: usize, m: usize) -> Vec<u64> {
     check(seed, x, n, m);
     let r = gf2::padded_len(words(n.min(m)), gf2::BASE);
