@@ -16,10 +16,10 @@ include = ["/src", "/testdata", "/README.md", "/LICENSE", "/NOTICE", "/SECURITY.
 synth = []
 
 [dependencies]
-sha2 = "0.10"
+sha2 = { version = "0.10", default-features = false }
 zeroize = "1.8"
 
-# Safe Rust only (the lints the Vernam workspace sets for this crate).
+# This crate's own code is safe Rust (the lints the Vernam workspace sets for this crate).
 [lints.rust]
 unsafe_code = "forbid"
 

@@ -15,8 +15,9 @@ dependency on Vernam: the inputs are frames and the output is bytes plus a repor
 > it to protect anything yet. Reports and review are welcome: see
 > [Review wanted](#review-wanted) and [SECURITY.md](SECURITY.md).
 
-License: Apache-2.0. Safe Rust only (`unsafe_code = "forbid"` in Cargo.toml). Dependencies:
-`sha2` and `zeroize`.
+License: Apache-2.0. This crate's own code is safe Rust (`unsafe_code = "forbid"` in
+Cargo.toml). Its two dependencies, `sha2` and `zeroize`, use `unsafe` for CPU intrinsics (SHA-NI,
+ARMv8 SHA) and volatile writes.
 
 ## Security claims and their limits
 
