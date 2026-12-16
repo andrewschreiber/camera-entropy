@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Camera-noise true random number generator: raw sensor frames in, extracted bytes and a
 //! per-block min-entropy claim out. It was written for the Vernam one-time-pad messenger; "SPEC
 //! §4" and "review doc 12" in these docs refer to that project's design spec and review notes.

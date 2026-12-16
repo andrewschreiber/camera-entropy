@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Synthetic Bayer sensor (Poisson shot noise + Gaussian read noise + digital-gain comb) for
 //! tests and demos. Not a source of entropy: it is driven by a seeded PRNG.
 

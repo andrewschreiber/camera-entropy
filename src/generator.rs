@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! The generator: feed raw frames, pull extracted bytes, read the claim.
 //!
 //! Frames pair up in arrival order: `(f0, f1), (f2, f3), ...`, so no frame is used twice.

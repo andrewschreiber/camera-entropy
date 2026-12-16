@@ -1,0 +1,18 @@
+camera-entropy
+Copyright 2026 the camera-entropy authors
+
+Licensed under the Apache License, Version 2.0 (SPDX: Apache-2.0). The full text is in LICENSE.
+
+This code was first written as crates/vernam-entropy of the Vernam workspace
+(https://github.com/andrewschreiber/vernam), where it was licensed AGPL-3.0-only. Its author
+renamed it camera-entropy and relicensed it to Apache-2.0 on 2026-12-16, when it moved to this
+repository with its history. Copies taken from the Vernam workspace before that date keep the
+licence they were received under.
+
+UNAUDITED: no cryptographer or entropy-source assessor has reviewed this code. See README.md
+and SECURITY.md.
+
+testdata/iphone13mini-red-pairdiff.txt is a histogram of sensor noise from one frame pair of a
+phone camera lying face down, recorded by the author. It holds no image content.
+
+Third-party Rust crates are listed in Cargo.lock and keep their own licences.

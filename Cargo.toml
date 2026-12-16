@@ -3,7 +3,7 @@ name = "camera-entropy"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 description = "Camera-sensor true random number generator: calibration, health tests, Toeplitz extraction"
 
 [features]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! The cross-session frame ledger (review doc 12, D1; SPEC-v0 4 "Frame ledger").
 //!
 //! The extractor is a fixed public function of the frames (one public seed), so the same frames

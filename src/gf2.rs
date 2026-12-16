@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Hankel matrix–vector products over GF(2) on `u64` words, LSB first
 //! (bit `i` is bit `i % 64` of word `i / 64`).
 //!
