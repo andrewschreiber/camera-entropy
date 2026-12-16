@@ -1,18 +1,22 @@
 [package]
-name = "vernam-entropy"
+name = "camera-entropy"
 version = "0.1.0"
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
-description = "Camera-noise TRNG for Vernam pads: calibration, health tests, Toeplitz extraction"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "Camera-sensor true random number generator: calibration, health tests, Toeplitz extraction"
 
 [features]
-# Synthetic sensor model (Poisson + Gaussian frames) for tests, demos and the FFI smoke test.
+# Synthetic sensor model (Poisson + Gaussian frames) for tests, demos and FFI smoke tests.
 synth = []
 
 [dependencies]
 sha2 = "0.10"
 zeroize = "1.8"
 
-[lints]
-workspace = true
+# Safe Rust only (the lints the Vernam workspace sets for this crate).
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

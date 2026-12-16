@@ -1,5 +1,5 @@
 # Signed v1 - v0 histogram of the red plane of one frame pair, iPhone 13 mini front camera,
-# 2026-12-08, collection pair 10 of the frame dump in docs/research/08 (pair10a/b.u16), 1536x1536 crop,
+# 2026-12-08, collection pair 10 of the frame dump in Vernam research note 08, 1536x1536 crop,
 # bggr, black 2112, white 16383, ISO 400, 1/30 s, face down; red = rows 1,3,.. cols 1,3,..
 # (589824 unclipped pixels, mean signal 382.4 DN, mean d -0.10 DN). Codes sit on a ~14.27 DN grid.
 # Format: one 'd count' line per non-zero count.

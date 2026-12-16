@@ -27,7 +27,8 @@ use crate::ledger::{frame_digests, FrameLedger, LedgerError, MemoryLedger};
 use crate::model;
 use crate::toeplitz;
 
-/// Pad entropy grade, as stored in the `VPAD1` header (`entropy_grade`).
+/// Entropy grade of the output. The codes match the `entropy_grade` byte of Vernam's `VPAD1`
+/// pad header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Grade {
@@ -2373,7 +2374,7 @@ mod tests {
     /// current sum falls back into the motion window). The pass condition has no tolerance: a block of
     /// `block_symbols` such symbols needs at most `COUPLING_SLACK_BITS`, which every block pays.
     ///
-    /// Slow in a debug build (60 to 90 s; 5 s in release): `cargo test -p vernam-entropy --release -- --ignored
+    /// Slow in a debug build (60 to 90 s; 5 s in release): `cargo test --release -- --ignored
     /// coupling_charge`.
     #[test]
     #[ignore = "slow exact enumeration; run with --ignored"]

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Camera-noise true random number generator for Vernam pads (SPEC-v0 §4).
+//! Camera-noise true random number generator: raw sensor frames in, extracted bytes and a
+//! per-block min-entropy claim out. It was written for the Vernam one-time-pad messenger; "SPEC
+//! §4" and "review doc 12" in these docs refer to that project's design spec and review notes.
 //!
 //! Pipeline: raw Bayer frames ([`RawFrame`]) → per-device [`Calibration`] (clean planes,
 //! digital-gain step, photon-transfer fit, pixel mask, assessed bound) → [`Generator`]
@@ -8,8 +10,8 @@
 //! seed, [`toeplitz::fixed_seed`]) → bytes plus a per-block claim `(k, m, eps)` in a [`Report`].
 //!
 //! ```no_run
-//! use vernam_entropy::{calibrate, CalConfig, Config, Generator, Plane};
-//! # fn frames() -> Vec<vernam_entropy::RawFrame> { vec![] }
+//! use camera_entropy::{calibrate, CalConfig, Config, Generator, Plane};
+//! # fn frames() -> Vec<camera_entropy::RawFrame> { vec![] }
 //! let levels = vec![frames(), frames(), frames()]; // bursts at 3+ brightness levels
 //! let cfg = CalConfig { only_planes: Some(vec![Plane::R]), ..Default::default() };
 //! let cal = calibrate(&levels, &cfg).unwrap();

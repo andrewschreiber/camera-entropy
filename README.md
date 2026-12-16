@@ -1,4 +1,4 @@
-# vernam-entropy
+# camera-entropy
 
 Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4). Safe Rust
 (`unsafe_code = "forbid"`). Dependencies: `sha2` (the fixed Toeplitz seed) and `zeroize`.
@@ -97,7 +97,7 @@ the tests.
 Throughput, measured on an M1 Max under heavy load from other processes (best of 5 trials):
 
 ```
-cargo test -p vernam-entropy --release -- --ignored --nocapture toeplitz_throughput
+cargo test --release -- --ignored --nocapture toeplitz_throughput
 karatsuba n=   32768 m=   8192:   19.31 MB/s in,    4.83 MB/s out   (the default block size)
  word-par n=   32768 m=   8192:    3.28 MB/s in,    0.82 MB/s out
 karatsuba n=   65536 m=  16384:   12.75 MB/s in,    3.19 MB/s out
@@ -109,7 +109,7 @@ The phone throughput is not measured.
 
 ## Tests
 
-`cargo test -p vernam-entropy --release` runs 11 tests and 1 doctest:
+`cargo test --release` runs 11 tests and 1 doctest:
 - Toeplitz equals the naive reference;
 - the output-length formula;
 - the 90B cutoffs;

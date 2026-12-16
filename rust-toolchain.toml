@@ -1,0 +1,6 @@
+# Rust stable with the components the checks use. The minimum version is `rust-version` in
+# Cargo.toml.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

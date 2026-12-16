@@ -54,6 +54,9 @@ use crate::gf2;
 pub const SEED_DELTA_LOG2: u32 = 64;
 
 /// The ASCII string the fixed seed is derived from.
+///
+/// The label keeps its original "Vernam" wording on purpose: changing it changes the seed, every
+/// claim's seed id and the test vector.
 pub const SEED_LABEL: &[u8] = b"Vernam Toeplitz seed v1";
 
 /// Short name of the fixed seed, the last word of [`SEED_LABEL`]: reported with every claim so a
@@ -301,7 +304,7 @@ mod tests {
     }
 
     /// Throughput benchmark (best of 5 trials, since a shared box is noisy). Run:
-    /// `cargo test -p vernam-entropy --release -- --ignored --nocapture toeplitz_throughput`.
+    /// `cargo test --release -- --ignored --nocapture toeplitz_throughput`.
     #[test]
     #[ignore]
     fn toeplitz_throughput() {

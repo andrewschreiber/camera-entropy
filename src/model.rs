@@ -11,7 +11,7 @@
 //!
 //! The probability of the most likely symbol is the circular autocorrelation at 0 of `p` folded
 //! mod `2^B`, i.e. `sum_a f_a^2` (Cauchy–Schwarz puts the maximum at 0), so
-//! `h = -log2 max_mu sum_a f_a(mu)^2`. This matches `tools/otp-entropy/scripts/cam_bound.py`
+//! `h = -log2 max_mu sum_a f_a(mu)^2`. This matches the author's unpublished `cam_bound.py`
 //! (exact Poisson, 64 offsets) when the fold is a no-op.
 
 /// Offsets of the quantizer grid tried for the worst case.
@@ -152,7 +152,7 @@ pub(crate) fn ln_gamma(x: f64) -> f64 {
 mod tests {
     use super::*;
 
-    /// Known answers from `tools/otp-entropy/scripts/cam_bound.py`'s exact-Poisson model
+    /// Known answers from the author's exact-Poisson reference script (`cam_bound.py`, unpublished)
     /// (iPhone 17 red plane: g = 7.788 DN/e-, step = 14.3 DN). Dark rows use the dark current
     /// 6.287 e-/s from the exposure sweep; lit rows use lambda = S / g.
     #[test]

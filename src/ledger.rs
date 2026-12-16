@@ -31,6 +31,9 @@ use crate::frame::RawFrame;
 pub const DIGEST_LEN: usize = 16;
 
 /// Domain label of the digest.
+///
+/// The label keeps its original "Vernam" wording on purpose: changing it would make every
+/// stored ledger miss replays of frames recorded before the change.
 pub const DIGEST_LABEL: &[u8] = b"Vernam frame phase digest v2";
 
 /// One CFA phase's ledger digest ([`frame_digests`]).
