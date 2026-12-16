@@ -137,6 +137,87 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Range rules for the fields with no other check: each fraction in its unit interval, each
+    /// tolerance in `(0, 1)`, each `z` finite. NaN fails every rule, so it cannot turn a check
+    /// off.
+    fn check(&self) -> Result<(), &'static str> {
+        let open = |v: f64| v > 0.0 && v < 1.0;
+        let upper = |v: f64| v > 0.0 && v <= 1.0;
+        let lower = |v: f64| (0.0..1.0).contains(&v);
+        let z = |v: f64| v.is_finite() && v >= 0.0;
+        if !(open(self.ptc_tolerance) && open(self.fano_tolerance) && open(self.comb_tolerance)) {
+            return Err("ptc_tolerance, fano_tolerance and comb_tolerance must be in (0, 1)");
+        }
+        if !(upper(self.min_tested_fraction)
+            && upper(self.saturation_headroom)
+            && upper(self.near_duplicate_fraction))
+        {
+            return Err(
+                "min_tested_fraction, saturation_headroom and near_duplicate_fraction must be \
+                 in (0, 1]",
+            );
+        }
+        if !(lower(self.max_clipped_fraction)
+            && lower(self.max_motion_fraction)
+            && lower(self.reuse_min_corr))
+        {
+            return Err(
+                "max_clipped_fraction, max_motion_fraction and reuse_min_corr must be in [0, 1)",
+            );
+        }
+        if !(z(self.signal_z)
+            && z(self.current_signal_z)
+            && z(self.motion_z)
+            && self.motion_z > 0.0)
+        {
+            return Err("signal_z, current_signal_z and motion_z out of range");
+        }
+        if !(self.ptc_fit_min_span.is_finite() && self.ptc_fit_min_span >= 1.0) {
+            return Err("ptc_fit_min_span must be finite and at least 1");
+        }
+        if !(self.min_symbol_h > 0.0 && self.min_symbol_h <= self.symbol_bits as f64) {
+            return Err("min_symbol_h must be in (0, symbol_bits]");
+        }
+        if self.min_bin_count == 0 || self.bin_fano_min_count == 0 {
+            return Err("min_bin_count and bin_fano_min_count must be at least 1");
+        }
+        if self.max_consecutive_failures == 0 {
+            return Err("max_consecutive_failures must be at least 1");
+        }
+        Ok(())
+    }
+
+    /// Whether a security-relevant field is looser than its default: a larger safety factor or
+    /// tolerance, a smaller `z`, a laxer fraction or bin count, or `bin_evidence` on. Such a
+    /// configuration still runs, but its output is never [`Grade::Trng`]
+    /// ([`Report::config_weakened`]). `block_symbols`, `symbol_bits`, `eps_log2`,
+    /// `max_buffered_bytes` and `max_consecutive_failures` are not looser either way; tighter
+    /// values of the others are fine.
+    pub fn is_weakened(&self) -> bool {
+        let d = Config::default();
+        self.safety > d.safety
+            || self.ptc_tolerance > d.ptc_tolerance
+            || self.fano_tolerance > d.fano_tolerance
+            || self.comb_tolerance > d.comb_tolerance
+            || self.ptc_fit_min_span != d.ptc_fit_min_span
+            || self.min_bin_count < d.min_bin_count
+            || self.bin_fano_min_count > d.bin_fano_min_count
+            || self.min_tested_fraction < d.min_tested_fraction
+            || self.min_symbol_h < d.min_symbol_h
+            || self.signal_z < d.signal_z
+            || self.current_signal_z < d.current_signal_z
+            || self.saturation_headroom > d.saturation_headroom
+            || self.motion_z > d.motion_z
+            || self.max_motion_fraction > d.max_motion_fraction
+            || self.max_clipped_fraction > d.max_clipped_fraction
+            || self.near_duplicate_fraction > d.near_duplicate_fraction
+            || self.reuse_band_pixels != d.reuse_band_pixels
+            || self.reuse_min_corr > d.reuse_min_corr
+            || self.bin_evidence
+    }
+}
+
 /// Default [`Config::max_buffered_bytes`]: 64 MiB.
 pub const DEFAULT_MAX_BUFFERED_BYTES: usize = 64 << 20;
 
@@ -273,11 +354,15 @@ pub struct Report {
     /// `Some(Grade::Trng)` once bytes exist, no hard health test failed in this session, the
     /// session never halted, and each count of soft failures (90B alarms, soft noise-model
     /// failures, soft reuse failures) was consistent with its false-alarm bound at every alarm
-    /// of the session (spec §4; a refusal is sticky). Every output block passed every
+    /// of the session (spec §4; a refusal is sticky), and the config is not weakened
+    /// (`config_weakened`). Every output block passed every
     /// test either way: a failing block is never output. Otherwise `None`: the output is not
     /// grade 0, and the caller mixes it with a CSPRNG (grade 1) or discards it.
     pub grade: Option<Grade>,
     pub halted: bool,
+    /// The [`Config`] loosens a security-relevant default ([`Config::is_weakened`]). The
+    /// output is then never [`Grade::Trng`].
+    pub config_weakened: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -539,16 +624,7 @@ impl Generator {
         if !(cfg.safety > 0.0 && cfg.safety <= 1.0) {
             return Err(ConfigError::Invalid("safety must be in (0, 1]"));
         }
-        if !(cfg.signal_z >= 0.0 && cfg.current_signal_z >= 0.0 && cfg.motion_z > 0.0) {
-            return Err(ConfigError::Invalid(
-                "signal_z, current_signal_z and motion_z out of range",
-            ));
-        }
-        if !(0.0..1.0).contains(&cfg.max_clipped_fraction) {
-            return Err(ConfigError::Invalid(
-                "max_clipped_fraction must be in [0, 1)",
-            ));
-        }
+        cfg.check().map_err(ConfigError::Invalid)?;
         // The fields are public, so a caller can build a calibration that `calibrate` and
         // `from_bytes` would refuse: check it again. Among the rules, the intercept is at least
         // the quantization variance `step^2 / 12` (calibrate raises a lower fit to it): an
@@ -776,6 +852,7 @@ impl Generator {
     pub fn report(&self) -> Report {
         let t = &self.tot;
         let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let config_weakened = self.cfg.is_weakened();
         Report {
             frames: self.frames,
             pairs: self.pairs,
@@ -808,9 +885,11 @@ impl Generator {
                 && self.hard_failures == 0
                 && self.tally.consistent()
                 && self.model_tally.consistent()
-                && self.reuse_tally.consistent())
-            .then_some(Grade::Trng),
+                && self.reuse_tally.consistent()
+                && !config_weakened)
+                .then_some(Grade::Trng),
             halted: self.halted,
+            config_weakened,
         }
     }
 
@@ -1641,6 +1720,59 @@ mod tests {
         let ones: u32 = pad.iter().map(|b| b.count_ones()).sum();
         let frac = ones as f64 / (8 * pad.len()) as f64;
         assert!((0.48..0.52).contains(&frac), "ones fraction {frac}");
+    }
+
+    /// Regression (library review 2026-12-16): a NaN fraction made its check's comparison
+    /// always false, so the check never fired, and loose tolerances (10x) still gave grade 0.
+    /// Every field is range-checked, and a config looser than the default runs but never gives
+    /// grade 0.
+    #[test]
+    fn weakened_configs_are_refused_or_not_grade_zero() {
+        let (mut sensor, cal) = fixture();
+        let nan: [fn(&mut Config); 8] = [
+            |c| c.near_duplicate_fraction = f64::NAN,
+            |c| c.max_motion_fraction = f64::NAN,
+            |c| c.min_tested_fraction = f64::NAN,
+            |c| c.saturation_headroom = f64::NAN,
+            |c| c.ptc_tolerance = f64::NAN,
+            |c| c.fano_tolerance = 10.0,
+            |c| c.signal_z = f64::INFINITY,
+            |c| c.min_symbol_h = 0.0,
+        ];
+        for (i, f) in nan.iter().enumerate() {
+            let mut cfg = Config::default();
+            f(&mut cfg);
+            assert!(
+                matches!(
+                    Generator::new(cal.clone(), cfg),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{i}"
+            );
+        }
+        assert!(!Config::default().is_weakened());
+        sensor.vignette = 0.8;
+        for (loose, weakened) in [(0.5, true), (0.25, false)] {
+            let cfg = Config {
+                ptc_tolerance: loose,
+                fano_tolerance: loose,
+                ..Config::default()
+            };
+            let mut gen = Generator::new(cal.clone(), cfg).unwrap();
+            let mut rng = Rng::new(42);
+            for _ in 0..10 {
+                gen.feed(sensor.frame(1000.0, &mut rng)).unwrap();
+            }
+            let r = gen.report();
+            assert!(r.blocks_passed >= 4, "{r:?}");
+            assert_eq!(r.config_weakened, weakened);
+            assert_eq!(r.grade.is_some(), !weakened, "{r:?}");
+        }
+        let evidence = Config {
+            bin_evidence: true,
+            ..Config::default()
+        };
+        assert!(evidence.is_weakened());
     }
 
     /// Regression (review): pixels with no shot signal were credited from their own noisy
