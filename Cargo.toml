@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Camera-sensor true random number generator: calibration, health tests, Toeplitz extraction"
+description = "Camera-sensor true random number generator: shot-noise model, calibration, health tests, Toeplitz extraction (UNAUDITED)"
+repository = "https://github.com/andrewschreiber/camera-entropy"
+readme = "README.md"
+keywords = ["trng", "entropy", "camera", "randomness", "extractor"]
+categories = ["cryptography", "multimedia::images"]
+include = ["/src", "/testdata", "/README.md", "/LICENSE", "/NOTICE", "/SECURITY.md"]
 
 [features]
 # Synthetic sensor model (Poisson + Gaussian frames) for tests, demos and FFI smoke tests.

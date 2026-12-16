@@ -1,9 +1,122 @@
 # camera-entropy
 
-Camera-noise true random number generator for Vernam pads (`docs/SPEC-v0.md` §4). Safe Rust
-(`unsafe_code = "forbid"`). Dependencies: `sha2` (the fixed Toeplitz seed) and `zeroize`.
+A true random number generator that reads the photon shot noise of an ordinary camera sensor.
+It takes raw Bayer frames, calibrates a noise model for the sensor, runs health tests on every
+block, credits a conservative min-entropy `k` per block from the physical model, and compresses
+each block with a Toeplitz hash to `m = k − 190` bits that are within statistical distance
+ε = 2^-64 of uniform. Each output block comes with its claim `(k, m, ε, δ, seed id)`.
 
-## Pipeline
+It was written as the entropy source of the Vernam one-time-pad messenger, but it has no
+dependency on Vernam: the inputs are frames and the output is bytes plus a report.
+
+> **UNAUDITED. No cryptographer or entropy-source assessor has reviewed the design or this
+> code, and no professional review is planned before this release.** It has had internal reviews
+> only (the author and AI-assisted audits). It has no NIST SP 800-90B validation. Do not rely on
+> it to protect anything yet. Reports and review are welcome: see
+> [Review wanted](#review-wanted) and [SECURITY.md](SECURITY.md).
+
+License: Apache-2.0. Safe Rust only (`unsafe_code = "forbid"` in Cargo.toml). Dependencies:
+`sha2` and `zeroize`.
+
+## Security claims and their limits
+
+The claim, per output block: the `m` output bits are within statistical distance ε of uniform
+(ε = 2^-64 by default, 2^-128 as an option), for all but a δ = 2^-64 share of extractor seeds,
+**if** the block's `n` input bits had at least `k` bits of min-entropy. A session of N blocks is
+within N·ε with the same δ. This is an information-theoretic statement (leftover hash lemma
+with a Toeplitz family; Markov's inequality on `Δ²` for the fixed seed). It is only as good as
+the credit `k`, and `k` rests on a physical model:
+
+- the photon shot noise of a **lit** sensor (Poisson), with read noise, fixed pattern and the
+  quantizer offset all treated as known to the attacker;
+- pixels independent, a still scene, and a device pipeline (ISP, driver, firmware) that does not
+  inject structure;
+- a safety factor of 0.5 on the model's per-symbol entropy, plus explicit charges for what the
+  published `m`, pass/fail outcomes and later checks reveal.
+
+The computational parts:
+
+- **The extractor seed** is one fixed public string, `SHA-256("Vernam Toeplitz seed v1" ‖
+  be64(i))` for i = 0, 1, …. The bound models the seed as uniform and independent of the camera;
+  SHA-256 is only the way the fixed seed is written down.
+- **The frame ledger** remembers a 128-bit truncated SHA-256 digest of every frame phase, so a
+  frame that is fed again (which would give the same output bytes: a two-time pad) fails hard.
+  That check relies on SHA-256 collision resistance and on the caller keeping the ledger
+  (`Generator::with_ledger`; `Generator::new` keeps it in memory for one generator only).
+
+Limits, stated plainly:
+
+- **An attacker who controls the light after the seed is public is not covered.** For any fixed
+  linear extractor there are `k`-sources that defeat it; whether a light-controlling attacker
+  can build one against a real sensor is open.
+- **A compromised camera, ISP, driver or firmware is out of scope.** A fake sensor that draws its
+  noise from a generator the attacker knows passes every test, and no statistical test on the
+  output can catch it.
+- **Health-check selection:** the bounds treat the source as unconditioned, but the generator
+  drops pixels, pairs and blocks on tests of their own data; the 1-bit pass charge covers
+  P(pass) ≥ ½ only.
+- **Not bounded:** crosstalk and image lag between pixels; the per-pixel signal bound on the
+  current pair; the 1-bit coupling charge is a numerical bound under the model, not a proof.
+- **The frame ledger is per device** and is lost if the caller loses it.
+- **No claim against a quantum-memory adversary** for the extractor.
+- **Real-device evidence is thin:** a few runs on a moto g 2025 and one on an iPhone 13 mini
+  (2026-12-07 and 2026-12-08, through the Vernam apps). No SP 800-90B assessment of real frames
+  exists.
+
+## Review wanted
+
+These questions are from Vernam's cryptographer review packet (2026-12-10). Answers to any of
+them are welcome, by email to security@vernam.chat or in a public issue.
+
+1. **The fixed public Toeplitz seed.** Is the ε claim defensible against an attacker who sets
+   each pixel's mean signal after the seed is public? Should the seed move to a per-device seed
+   from the OS CSPRNG at calibration, or to a two-source construction?
+2. Is the leak accounting complete (what a block publishes: `m`, pass/fail, the next pair's
+   check outcomes, later blocks over the same pixels)? Is the step "average-case min-entropy
+   loses at most b bits per b-bit published value" applied correctly when the published values
+   depend on later blocks?
+3. Is the Markov-on-`Δ²` step (`m = k − 190` for ε = δ = 2^-64) correct, and is the
+   session-level hybrid argument (`union_eps_log2 = log2 N − 64`) correct with one δ per
+   session?
+4. Health-check selection: is the proposed repair (test only data that is not extracted, and
+   halt instead of drop) enough to remove the selection gap?
+5. Are the shot-noise model, the safety factor of 0.5 and the 0.5-bit coupling charge
+   (`generator.rs`, spec note 2 below) conservative enough for real phone sensors?
+
+## Usage
+
+```rust,no_run
+use camera_entropy::{calibrate, CalConfig, Config, Generator, Plane, RawFrame};
+
+# fn frames() -> Vec<RawFrame> { vec![] }
+// Calibrate once per device and settings, from bursts (4+ frames each) at 3+ brightness levels.
+let levels = vec![frames(), frames(), frames()];
+let cfg = CalConfig { only_planes: Some(vec![Plane::R]), ..Default::default() };
+let cal = calibrate(&levels, &cfg)?;
+let stored = cal.to_bytes(); // keep it; `Calibration::from_bytes` loads it
+
+// Feed raw frames; read bytes as they become available.
+let mut gen = Generator::new(cal, Config::default())?;
+for f in frames() {
+    gen.feed(f)?;
+}
+let mut out = vec![0u8; gen.available()];
+gen.read(&mut out)?; // syncs the frame ledger first
+let report = gen.report(); // per-block k, m, eps; blocks dropped; grade
+# let _ = (stored, report);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The `synth` feature exposes a synthetic sensor (`synth::Sensor`) for tests and demos.
+
+The design follows section 4 of the Vernam specification (`docs/SPEC-v0.md` in the
+[Vernam repository](https://github.com/andrewschreiber/vernam)); the sections below call it
+SPEC-v0 or SPEC §4, and "research", "review doc" or "doc" numbers refer to that repository's
+`docs/research/`.
+
+## Design details
+
+### Pipeline
 
 1. **`RawFrame`**: `u16` Bayer samples (packed, raster order), width, height, `Cfa`, black and
    white level, ISO, exposure.
@@ -48,7 +161,7 @@ the read noise, the fixed pattern and the grid offset, so the model takes the wo
 
 The symbol is `q1 − q0 mod 2^B`. Its most likely value has probability `Σ_a f_a²`, where `f` is
 `p` folded mod `2^B`. This value is exact, by Cauchy–Schwarz. Two known-answer tests check the
-model against `tools/otp-entropy/scripts/cam_bound.py`: 0.055 / 1.680 / 2.167 bits dark, and
+model against the author's unpublished exact-Poisson script (`cam_bound.py`): 0.055 / 1.680 / 2.167 bits dark, and
 2.681 / 4.388 / 5.184 bits lit at 100 / 1000 / 3000 DN.
 
 Per block, `k = safety × Σ_bins n_b · min(h(bin lower edge, g), h_bound) − leak`. In this formula:
@@ -96,7 +209,7 @@ the tests.
 
 Throughput, measured on an M1 Max under heavy load from other processes (best of 5 trials):
 
-```
+```text
 cargo test --release -- --ignored --nocapture toeplitz_throughput
 karatsuba n=   32768 m=   8192:   19.31 MB/s in,    4.83 MB/s out   (the default block size)
  word-par n=   32768 m=   8192:    3.28 MB/s in,    0.82 MB/s out
@@ -107,9 +220,10 @@ karatsuba n= 1048576 m= 262144:    2.47 MB/s in,    0.62 MB/s out
 Synthetic iPhone-17-like frames give `k ≈ 2.1` bits per symbol at 1000 DN, so `m/n ≈ 0.26`.
 The phone throughput is not measured.
 
-## Tests
+### Tests
 
-`cargo test --release` runs 11 tests and 1 doctest:
+`cargo test --release` runs 35 unit tests (2 of them ignored benchmarks or slow checks), the crate
+doctest and the README example (both compiled, not run). The first tests were:
 - Toeplitz equals the naive reference;
 - the output-length formula;
 - the 90B cutoffs;
@@ -130,7 +244,7 @@ The phone throughput is not measured.
 
 The `synth` feature exposes the synthetic sensor (`synth::Sensor`, `synth::Rng`).
 
-## Spec notes
+### Spec notes
 
 These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchanged.
 
@@ -261,7 +375,7 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give
       the count and `lambda`. To regain grade 0,
       start a new `Generator`.
-    - Mixing with a CSPRNG (grade 1) is left to the caller (`vernam-otp`). The `Grade` enum
+    - Mixing with a CSPRNG (grade 1) is left to the caller (in Vernam, `vernam-otp`). The `Grade` enum
       matches the `VPAD1` codes.
 12. **Frame format:**
     - One black level for all planes. Android gives a per-channel pattern: pass its maximum, or
@@ -288,10 +402,12 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
     differently; an older one loads as `CalError::Stale`. (2 since 2026-12-08: `VCAL1` stored
     the comb step from raw codes, which was 1 on the iPhone 13 mini, and the old PTC weights.)
 
-## Open issues
+### Open issues
 
-- **I did not run this crate on real iPhone frames.** Only synthetic frames went through it. The
-  next step is to calibrate it with the `tools/otp-entropy` run directories (the author's unpublished probe data).
+- **Few real-device runs.** (Corrected 2026-12-16: this said the crate had not run on real
+  iPhone frames.) It ran on a moto g 2025 (2026-12-07, several sessions) and once on an
+  iPhone 13 mini (2026-12-08, grade 0, no failures), through the Vernam apps. One run per
+  phone model is not a false-alarm rate, and no SP 800-90B assessment of real frames exists.
 - **No hardware carry-less multiply.** Safe Rust cannot call `vmull_p64` / `pclmulqdq`, because
   target-feature intrinsics need an `unsafe` call at the boundary. The extractor is software
   only.

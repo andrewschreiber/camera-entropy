@@ -28,6 +28,8 @@
 //! What the claim rests on: the photon shot noise of a lit sensor, with read noise, fixed
 //! pattern and the quantizer offset all treated as known to the attacker; pixels independent; a
 //! still scene; a device pipeline that does not inject structure. See the crate README for the limits.
+//!
+//! UNAUDITED: no cryptographer or entropy-source assessor has reviewed this crate.
 
 pub mod calibration;
 pub mod frame;
@@ -39,6 +41,11 @@ pub mod model;
 #[cfg(any(test, feature = "synth"))]
 pub mod synth;
 pub mod toeplitz;
+
+// Compiles the README example.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 pub use calibration::{calibrate, CalConfig, CalError, Calibration, PixelMask, CAL_FORMAT_VERSION};
 pub use frame::{Cfa, FrameError, Plane, RawFrame};
