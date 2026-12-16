@@ -421,7 +421,7 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
     // 4. Pixel mask: mean over levels of observed / predicted variance (a second pass, so each
     //    level counts equally and the test has 2P degrees of freedom per level).
     let mut ratio_sum = vec![0f32; nc];
-    let mut ratio_n = vec![0u8; nc];
+    let mut ratio_n = vec![0u32; nc];
     for level in levels {
         st.compute(level, &idxs, black, white);
         for k in 0..nc {
@@ -877,6 +877,32 @@ mod tests {
                 "{i}"
             );
         }
+    }
+
+    /// Regression (library review 2026-12-16): the per-pixel level count was a `u8`. With 256
+    /// levels it overflowed (a panic in debug; in release it wrapped to 0 and every pixel was
+    /// masked while calibrate still returned `Ok`).
+    #[test]
+    fn many_levels_do_not_overflow_the_mask_count() {
+        let sensor = crate::synth::Sensor::iphone17_like(128, 96);
+        let mut rng = crate::synth::Rng::new(256);
+        let levels: Vec<Vec<RawFrame>> = (0..256)
+            .map(|i| 150.0 + 10.0 * i as f64)
+            .map(|s| (0..4).map(|_| sensor.frame(s, &mut rng)).collect())
+            .collect();
+        // Short levels on a small frame measure the plane correlation loosely: allow more.
+        let cfg = CalConfig {
+            only_planes: Some(vec![Plane::R]),
+            max_plane_corr: 0.2,
+            ..Default::default()
+        };
+        let cal = calibrate(&levels, &cfg).unwrap();
+        let clean = 128 * 96 / 4;
+        assert!(
+            cal.mask.count() * 10 < clean,
+            "{} of {clean}",
+            cal.mask.count()
+        );
     }
 
     /// Regression (first moto g run, 2026-12-07): face-down mode run face up calibrated from a
