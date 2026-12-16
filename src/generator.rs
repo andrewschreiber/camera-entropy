@@ -549,19 +549,12 @@ impl Generator {
                 "max_clipped_fraction must be in [0, 1)",
             ));
         }
-        // The intercept is at least the quantization variance `step^2 / 12` (calibrate raises a
-        // lower fit to it): an intercept near 0 would make the noise-model weights blow up.
-        if !(cal.gain_step >= 1.0
-            && cal.ptc_slope > 0.0
-            && cal.ptc_intercept >= cal.gain_step * cal.gain_step / 12.0
-            && cal.h_bound >= 0.0)
-        {
-            return Err(ConfigError::Invalid("calibration values out of range"));
-        }
+        // The fields are public, so a caller can build a calibration that `calibrate` and
+        // `from_bytes` would refuse: check it again. Among the rules, the intercept is at least
+        // the quantization variance `step^2 / 12` (calibrate raises a lower fit to it): an
+        // intercept near 0 would make the noise-model weights blow up.
+        cal.check().map_err(ConfigError::Invalid)?;
         let (w, h) = (cal.width as usize, cal.height as usize);
-        if cal.mask.len() != w * h {
-            return Err(ConfigError::Invalid("mask size does not match the frame"));
-        }
         let clean_idx: Vec<u32> = (0..h)
             .flat_map(|y| (0..w).map(move |x| (y, x)))
             .filter(|&(y, x)| cal.clean[2 * (y % 2) + x % 2])

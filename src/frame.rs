@@ -102,17 +102,39 @@ impl RawFrame {
     }
 
     pub fn validate(&self) -> Result<(), FrameError> {
-        if self.width < 4 || self.height < 4 || self.width % 2 == 1 || self.height % 2 == 1 {
-            return Err(FrameError::BadDimensions);
-        }
-        if self.samples.len() != self.width as usize * self.height as usize {
+        check_geometry(self.width, self.height, self.black_level, self.white_level)?;
+        if self.samples.len() != pixel_count(self.width, self.height) {
             return Err(FrameError::SampleCount);
-        }
-        if self.white_level <= self.black_level {
-            return Err(FrameError::BadLevels);
         }
         Ok(())
     }
+}
+
+/// Largest frame width or height. With it, `width * height` is at most 2^30, which fits a
+/// `usize` on a 32-bit target and a `u32` pixel index.
+pub(crate) const MAX_DIMENSION: u32 = 1 << 15;
+
+/// The geometry and level rules a frame and a calibration share: width and height even and in
+/// `4..=MAX_DIMENSION`, and `white_level > black_level`.
+pub(crate) fn check_geometry(
+    width: u32,
+    height: u32,
+    black_level: u16,
+    white_level: u16,
+) -> Result<(), FrameError> {
+    let ok = |d: u32| (4..=MAX_DIMENSION).contains(&d) && d % 2 == 0;
+    if !ok(width) || !ok(height) {
+        return Err(FrameError::BadDimensions);
+    }
+    if white_level <= black_level {
+        return Err(FrameError::BadLevels);
+    }
+    Ok(())
+}
+
+/// `width * height`; call it only after [`check_geometry`], which keeps the product in range.
+pub(crate) fn pixel_count(width: u32, height: u32) -> usize {
+    width as usize * height as usize
 }
 
 impl Drop for RawFrame {
@@ -137,7 +159,7 @@ impl std::fmt::Debug for RawFrame {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
-    /// Width or height below 4 or odd.
+    /// Width or height below 4, above 32768, or odd.
     BadDimensions,
     /// `samples.len() != width * height`.
     SampleCount,

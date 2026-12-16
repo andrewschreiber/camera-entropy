@@ -15,9 +15,16 @@
 //! 5. **Assessed bound:** the model's `h` at the brightest calibrated signal bin, so live
 //!    accounting never extrapolates the fit upward; optionally capped by an external assessment.
 
-use crate::frame::{Cfa, FrameError, Plane, RawFrame};
+use crate::frame::{self, Cfa, FrameError, Plane, RawFrame};
 use crate::health;
 use crate::model;
+
+/// Smallest photon-transfer slope (conversion gain) accepted, DN/e⁻: 100 electrons per DN.
+/// Real sensors are well above it (iPhone 17 red: 7.8; a 14-bit sensor with a 100,000 e⁻ full
+/// well: 0.16). The model's cost grows as `sqrt(S / slope)`, so a near-zero slope from a
+/// corrupted calibration, or a fit over frames with no shot noise, would stall
+/// [`crate::Generator::new`] for minutes.
+pub const MIN_PTC_SLOPE: f64 = 0.01;
 
 /// Pixels excluded from symbol extraction (1 bit per frame pixel, raster order).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +154,8 @@ pub enum CalError {
     NoComb,
     PtcFit(&'static str),
     Decode(&'static str),
+    /// The calibration's values break a rule of [`Calibration::validate`].
+    Invalid(&'static str),
     /// A stored calibration from an older estimator (`found` is its format version, `current`
     /// this build's). Its numbers were measured by code that no longer runs (`VCAL1` recorded
     /// the comb step from raw codes, which gave 1 on the iPhone 13 mini's 14.27 DN grid):
@@ -388,6 +397,11 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
     if ptc_slope <= 0.0 {
         return Err(CalError::PtcFit("variance does not grow with signal"));
     }
+    if ptc_slope < MIN_PTC_SLOPE {
+        return Err(CalError::PtcFit(
+            "slope below MIN_PTC_SLOPE: no measurable shot noise",
+        ));
+    }
     // A frame's variance is at least the quantization's `step^2 / 12`, but the fitted intercept
     // can fall below it, even below 0, when read noise is small next to the fit's noise
     // (review 2026-12-08: a synthetic sensor with no read noise, whose electron lattice reads
@@ -436,7 +450,7 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
         h_bound = h_bound.min(ext);
     }
 
-    Ok(Calibration {
+    let cal = Calibration {
         device: cfg.device.clone(),
         width: f0.width,
         height: f0.height,
@@ -455,7 +469,9 @@ pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibratio
         signal_max,
         h_bound,
         mask,
-    })
+    };
+    cal.validate()?;
+    Ok(cal)
 }
 
 /// Per-pixel sums over one level's disjoint pairs.
@@ -606,18 +622,23 @@ impl Calibration {
         for v in f.iter_mut() {
             *v = f64::from_le_bytes(r.arr()?);
         }
-        let len = u64::from_le_bytes(r.arr()?) as usize;
-        if len != width as usize * height as usize {
-            return Err(CalError::Decode("mask length"));
+        // Check the geometry, the mask length and the bytes left before the mask is allocated:
+        // a corrupted header must not be able to ask for an allocation that aborts.
+        frame::check_geometry(width, height, black_level, white_level)
+            .map_err(|_| CalError::Decode("geometry or levels"))?;
+        let len = u64::from_le_bytes(r.arr()?);
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&l| l == frame::pixel_count(width, height))
+            .ok_or(CalError::Decode("mask length"))?;
+        if b.len() - r.i != len.div_ceil(64) * 8 {
+            return Err(CalError::Decode("mask bytes"));
         }
         let mut mask = PixelMask::new(len);
         for wd in mask.bits.iter_mut() {
             *wd = u64::from_le_bytes(r.arr()?);
         }
-        if r.i != b.len() {
-            return Err(CalError::Decode("trailing bytes"));
-        }
-        Ok(Calibration {
+        let cal = Calibration {
             device,
             width,
             height,
@@ -636,7 +657,55 @@ impl Calibration {
             signal_max: f[9],
             h_bound: f[10],
             mask,
-        })
+        };
+        cal.validate()?;
+        Ok(cal)
+    }
+
+    /// Checks the rules every calibration must meet before a generator uses it: the frame
+    /// geometry and level rules ([`RawFrame::validate`]), a mask of `width * height` pixels,
+    /// finite numbers, `gain_step >= 1`, `ptc_slope >= MIN_PTC_SLOPE`, an intercept at least the
+    /// quantization variance `gain_step^2 / 12`, and `h_bound` in `0..=16`. [`calibrate`],
+    /// [`Calibration::from_bytes`] and [`crate::Generator::new`] all call it, because the fields
+    /// are public.
+    pub fn validate(&self) -> Result<(), CalError> {
+        self.check().map_err(CalError::Invalid)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        frame::check_geometry(self.width, self.height, self.black_level, self.white_level)
+            .map_err(|e| match e {
+                FrameError::BadLevels => "white_level must be above black_level",
+                _ => "width and height must be even and in 4..=32768",
+            })?;
+        if self.mask.len() != frame::pixel_count(self.width, self.height) {
+            return Err("mask size does not match the frame");
+        }
+        let scalars = [
+            self.gain_step,
+            self.ptc_slope,
+            self.ptc_intercept,
+            self.read_noise_e,
+            self.signal_min,
+            self.signal_max,
+            self.h_bound,
+        ];
+        if !self
+            .plane_corr
+            .iter()
+            .chain(&scalars)
+            .all(|v| v.is_finite())
+        {
+            return Err("calibration values must be finite");
+        }
+        if !(self.gain_step >= 1.0
+            && self.ptc_slope >= MIN_PTC_SLOPE
+            && self.ptc_intercept >= self.gain_step * self.gain_step / 12.0
+            && (0.0..=16.0).contains(&self.h_bound))
+        {
+            return Err("calibration values out of range");
+        }
+        Ok(())
     }
 }
 
@@ -737,6 +806,77 @@ mod tests {
             Calibration::from_bytes(&old),
             Err(CalError::Decode("bad magic"))
         );
+    }
+
+    /// A stored `VCAL2` header that ends right after the mask length.
+    fn header(width: u32, height: u32, black: u16, white: u16, mask_len: u64) -> Vec<u8> {
+        let mut b = MAGIC.to_vec();
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&width.to_le_bytes());
+        b.extend_from_slice(&height.to_le_bytes());
+        b.push(0);
+        b.extend_from_slice(&black.to_le_bytes());
+        b.extend_from_slice(&white.to_le_bytes());
+        b.extend_from_slice(&[0; 4 + 8 + 1]);
+        for v in [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 2.0, 4.0f64] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&mask_len.to_le_bytes());
+        b
+    }
+
+    /// Regression (library review 2026-12-16): a 132-byte header asked for a 2.3e18-byte mask
+    /// and aborted the process, which no `catch_unwind` can turn into an error. The geometry
+    /// and the mask length are checked against the bytes left before anything is allocated.
+    #[test]
+    fn corrupted_headers_are_refused_before_allocating() {
+        let huge = header(u32::MAX, u32::MAX, 0, 1023, (u32::MAX as u64).pow(2));
+        assert_eq!(huge.len(), 132);
+        assert!(matches!(
+            Calibration::from_bytes(&huge),
+            Err(CalError::Decode(_))
+        ));
+        // In range, but the 128 MiB mask is missing.
+        let short = header(1 << 15, 1 << 15, 0, 1023, 1 << 30);
+        assert_eq!(
+            Calibration::from_bytes(&short),
+            Err(CalError::Decode("mask bytes"))
+        );
+        // A 32-bit target would wrap 65536 * 65536 to 0.
+        let wraps = header(1 << 16, 1 << 16, 0, 1023, 0);
+        assert!(Calibration::from_bytes(&wraps).is_err());
+    }
+
+    /// Regression (library review 2026-12-16): a stored calibration with `white_level <
+    /// black_level` decoded, then made `Generator::new` panic (debug) or allocate without
+    /// bound (release); a near-zero slope stalled it for minutes. Decoding, `validate` and
+    /// `Generator::new` refuse every such calibration.
+    #[test]
+    fn invalid_calibrations_are_refused() {
+        let (_, cal) = crate::synth::fixture();
+        assert_eq!(cal.validate(), Ok(()));
+        let breaks: [fn(&mut Calibration); 7] = [
+            |c| (c.black_level, c.white_level) = (3000, 1000),
+            |c| c.white_level = c.black_level,
+            |c| c.width += 1,
+            |c| c.ptc_slope = 1e-4,
+            |c| c.h_bound = f64::NAN,
+            |c| c.plane_corr[0] = f64::INFINITY,
+            |c| c.gain_step = 0.5,
+        ];
+        for (i, f) in breaks.iter().enumerate() {
+            let mut bad = cal.clone();
+            f(&mut bad);
+            assert!(matches!(bad.validate(), Err(CalError::Invalid(_))), "{i}");
+            assert!(Calibration::from_bytes(&bad.to_bytes()).is_err(), "{i}");
+            assert!(
+                matches!(
+                    crate::Generator::new(bad, crate::Config::default()),
+                    Err(crate::ConfigError::Invalid(_))
+                ),
+                "{i}"
+            );
+        }
     }
 
     /// Regression (first moto g run, 2026-12-07): face-down mode run face up calibrated from a
