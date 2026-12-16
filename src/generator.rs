@@ -27,18 +27,13 @@ use crate::ledger::{frame_digests, FrameLedger, LedgerError, MemoryLedger};
 use crate::model;
 use crate::toeplitz;
 
-/// Entropy grade of the output. The codes match the `entropy_grade` byte of Vernam's `VPAD1`
-/// pad header.
+/// Entropy grade of the output ([`Report::grade`]). This crate grades only its own output;
+/// a caller that mixes it with a CSPRNG labels the mix itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Grade {
     /// Physical TRNG with an assessed bound; no health test failed in the session, apart from
     /// SP 800-90B alarms at a count consistent with their design false-alarm rate.
-    Trng = 0,
-    /// TRNG output XORed with CSPRNG output.
-    TrngXorCsprng = 1,
-    /// CSPRNG only. Never labelled a one-time pad.
-    CsprngOnly = 2,
+    Trng,
 }
 
 #[derive(Clone, Debug)]
@@ -300,7 +295,7 @@ pub struct Drops {
     /// Partial blocks discarded by a frame-level failure or a rollback.
     pub partial: u64,
     /// Blocks whose extraction failed. Always 0 since the seed became fixed (2026-12-08); kept
-    /// so the four counts keep their meaning in stored reports and the FFI.
+    /// so the four counts keep their meaning in stored reports.
     pub extract: u64,
 }
 
@@ -357,7 +352,7 @@ pub struct Report {
     /// of the session (spec §4; a refusal is sticky), and the config is not weakened
     /// (`config_weakened`). Every output block passed every
     /// test either way: a failing block is never output. Otherwise `None`: the output is not
-    /// grade 0, and the caller mixes it with a CSPRNG (grade 1) or discards it.
+    /// grade 0; a caller may mix it with a CSPRNG or discard it.
     pub grade: Option<Grade>,
     pub halted: bool,
     /// The [`Config`] loosens a security-relevant default ([`Config::is_weakened`]). The

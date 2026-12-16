@@ -9,9 +9,9 @@
 //! (a hard `DuplicateFrame { kind: Replayed }`).
 //!
 //! The core does no I/O: it computes the digests ([`frame_digests`], one per CFA phase) and
-//! asks a [`FrameLedger`].
-//! The FFI implements one on an append-only file; [`MemoryLedger`] keeps a session's digests in
-//! memory (tests, and `Generator::new`, which then protects one session only).
+//! asks a [`FrameLedger`]. A caller may implement one on an append-only file (Vernam's FFI
+//! does); [`MemoryLedger`] keeps a session's digests in memory (tests, and `Generator::new`,
+//! which then protects one session only).
 //!
 //! Durability order: the generator records each frame's digest when it is fed and calls
 //! [`FrameLedger::sync`] in [`crate::Generator::read`], **before** any byte is copied out, so

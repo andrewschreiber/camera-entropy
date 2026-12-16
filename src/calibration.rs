@@ -551,7 +551,7 @@ pub const CAL_FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"VCAL2\0\0\0";
 
 impl Calibration {
-    /// Versioned little-endian encoding, for the app to store per device.
+    /// Versioned little-endian encoding, for a caller to store per device.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Vec::new();
         o.extend_from_slice(MAGIC);

@@ -371,12 +371,13 @@ These are choices where SPEC-v0 §4 is silent or ambiguous. SPEC-v0.md is unchan
       the 90B rule (Chernoff, 2^-40, sticky). On real iPhone block layouts the per-block bound
       is 5.4e-8; per pair, reuse is 5.9e-7. A halt still costs grade 0. SPEC §4 has the math.
     - `Report.grade` is `Some(Grade::Trng)` only when bytes exist, no hard health test failed,
-      the session never halted, and the 90B count is consistent. Otherwise it is `None`.
+      the session never halted, the 90B count is consistent, and the `Config` is not looser than
+      the default (`Config::is_weakened`, `Report.config_weakened`). Otherwise it is `None`.
       `Report.failures` includes the 90B alarms; `alarms_90b` and `alarms_90b_expected` give
       the count and `lambda`. To regain grade 0,
       start a new `Generator`.
-    - Mixing with a CSPRNG (grade 1) is left to the caller (in Vernam, `vernam-otp`). The `Grade` enum
-      matches the `VPAD1` codes.
+    - Mixing with a CSPRNG is left to the caller (in Vernam, `vernam-otp`, which owns the
+      `VPAD1` grade codes). `Grade` has one variant, `Trng`; any other label is the caller's.
 12. **Frame format:**
     - One black level for all planes. Android gives a per-channel pattern: pass its maximum, or
       add per-plane black levels in v0.1.
