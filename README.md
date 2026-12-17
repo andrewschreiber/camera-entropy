@@ -77,6 +77,20 @@ These are accepted for 0.1.0 (decided 2026-12-16).
   level that you trust (on Android, the maximum of the per-channel pattern; spec note 12). The
   fix is future work: measure the black level and the read noise from dark frames, and fix the
   intercept from them.
+- **The photon-transfer slope floor, `MIN_PTC_SLOPE = 0.01` DN/e⁻** (100 electrons per DN).
+  Calibration refuses a smaller fitted slope, and `Calibration::validate` refuses a stored one.
+  The value is chosen from typical sensor values, not measured: iPhone 17 red is 7.8 DN/e⁻, and
+  a 14-bit sensor with a 100,000 e⁻ full well is about 0.16. The floor stops a corrupted
+  calibration, or a fit over frames with no shot noise, from stalling `Generator::new` (the
+  model's cost grows as `sqrt(S / slope)`). It is not a security bound. A real sensor below it
+  cannot be used.
+- **A weakened `Config` never gets a grade.** `Config::is_weakened` is true when a
+  security-relevant field is looser than its default: a larger safety factor or tolerance, a
+  smaller `z`, a laxer fraction or bin count, a changed `ptc_fit_min_span` or
+  `reuse_band_pixels`, or `bin_evidence` on. Such a configuration still runs and still outputs
+  bytes, but `Report.config_weakened` is true and `Report.grade` is `None`. Tighter values are
+  fine. `block_symbols`, `symbol_bits`, `eps_log2`, `max_buffered_bytes` and
+  `max_consecutive_failures` do not count either way.
 
 ## Review wanted
 
