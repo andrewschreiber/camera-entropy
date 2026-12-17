@@ -242,6 +242,16 @@ fn plane_correlations(levels: &[Vec<RawFrame>]) -> [f64; 4] {
 
 /// Calibrate from `levels`: each level is a burst (at least 4 frames) at one constant
 /// illumination; all frames share geometry and capture settings.
+///
+/// # Known limit: the black level is trusted
+///
+/// The frames' reported `black_level` is not measured. Every signal `S` is taken as DN above it,
+/// in the fit and in the live credit. If the reported value is below the true black level by
+/// `Δ` DN, every `S` is `Δ` too high. The photon-transfer intercept is a free parameter, so it
+/// absorbs the error (`var = (o − slope·Δ) + slope·S`), and the fit, the pixel mask and the
+/// live noise-model checks still agree with the frames. The credit, which grows with `S`, is
+/// then too high, and no [`crate::HealthEvent`] is raised. Pass a black level that you trust.
+/// The fix (measure the black level and the read noise from dark frames) is future work.
 pub fn calibrate(levels: &[Vec<RawFrame>], cfg: &CalConfig) -> Result<Calibration, CalError> {
     let f0 = levels
         .first()

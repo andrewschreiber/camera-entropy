@@ -64,6 +64,20 @@ Limits, stated plainly:
   (2026-12-07 and 2026-12-08, through the Vernam apps). No SP 800-90B assessment of real frames
   exists.
 
+## Known limits
+
+These are accepted for 0.1.0 (decided 2026-12-16).
+
+- **The black level is trusted, not measured.** `calibrate` and the generator take the frames'
+  reported `black_level` as correct, and every signal `S` is DN above it. If the reported value
+  is below the true black level by `Δ` DN, every `S` is `Δ` too high. The photon-transfer
+  intercept is a free parameter, so it absorbs the error (`var = (o − slope·Δ) + slope·S`). The
+  fit, the pixel mask and the live noise-model checks then still agree with the frames. The
+  credit `k` grows with `S`, so it is too high, and no `HealthEvent` is raised. Pass a black
+  level that you trust (on Android, the maximum of the per-channel pattern; spec note 12). The
+  fix is future work: measure the black level and the read noise from dark frames, and fix the
+  intercept from them.
+
 ## Review wanted
 
 These questions are from Vernam's cryptographer review packet (2026-12-10). Answers to any of
